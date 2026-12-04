@@ -58,6 +58,8 @@ BOOK = {
     "max_trades_per_week": 10,
 }
 EQUAL_WEIGHT = {"rebalance_days": 21, "gross": 1.0}  # reference only: it ignores the trade cap
+# 1/289 of the book is 0.35%, under the 0.5% order floor: with the floor on, the reference never trades.
+EQUAL_WEIGHT_BOOK = {"max_trades_per_week": None, "min_trade_pct": 0.0}
 
 
 def combos():
@@ -148,7 +150,8 @@ def cmd_dev(args):
     print(f"busiest week across all {len(results)} runs: {busiest} fills (cap {BOOK['max_trades_per_week']})")
     assert busiest <= BOOK["max_trades_per_week"], "the weekly cap was broken in a dev run"
 
-    ew = run(args.api, symbols, "equal_weight", EQUAL_WEIGHT, DEV_START, DEV_END, max_trades_per_week=None)
+    ew = run(args.api, symbols, "equal_weight", EQUAL_WEIGHT, DEV_START, DEV_END, **EQUAL_WEIGHT_BOOK)
+    assert ew["metrics"]["num_trades"] > 0, "the equal-weight reference did not trade"
     bench = {
         "symbols": len(symbols),
         "equal_weight": yearly(ew["metrics"]["monthly"]),
@@ -232,7 +235,7 @@ def cmd_select(args):
         print(f"| {d} | " + " | ".join(cells) + " |")
 
     print("\n## Walk-forward: chosen on 2018..T-1 only, measured in T")
-    print("| T | chosen | chosen in T (5-offset mean) | offset 0 only | family median | equal weight | SPY |")
+    print("| T | chosen | chosen in T (5-offset mean) | offset 0 only | grid median that year | equal weight | SPY |")
     print("|---|---|---|---|---|---|---|")
     wf = []
     for t in WF_TEST_YEARS:
@@ -272,7 +275,7 @@ def cmd_select(args):
     print("| year | " + " | ".join(str(y) for y in SCORE_YEARS) + " |")
     print("|---|" + "---|" * len(SCORE_YEARS))
     print("| chosen | " + " | ".join(pct(table[best]["years"][y]) for y in SCORE_YEARS) + " |")
-    print("| family median | " + " | ".join(pct(statistics.median(table[x]["years"][y] for x in keys)) for y in SCORE_YEARS) + " |")
+    print("| grid median that year | " + " | ".join(pct(statistics.median(table[x]["years"][y] for x in keys)) for y in SCORE_YEARS) + " |")
     print("| equal weight | " + " | ".join(pct(ew[y]) for y in SCORE_YEARS) + " |")
     print("| SPY | " + " | ".join(pct(spy[y]) for y in SCORE_YEARS) + " |")
 
@@ -312,7 +315,8 @@ def cmd_final(args):
 
     offsets = {o: go(frozen["strategy"], strategy_params(c, o))["metrics"]["total_return"] for o in OFFSETS[1:]}
     costly = go(frozen["strategy"], frozen["params"], fee_bps=15, slippage_bps=15)["metrics"]["total_return"]
-    ew = go("equal_weight", EQUAL_WEIGHT, max_trades_per_week=None)["metrics"]
+    ew = go("equal_weight", EQUAL_WEIGHT, **EQUAL_WEIGHT_BOOK)["metrics"]
+    assert ew["num_trades"] > 0, "the equal-weight reference did not trade"
 
     def family(k):
         r = go("momentum_rotation", strategy_params(dict(zip(DIMS, k)), 0))["metrics"]
@@ -323,6 +327,9 @@ def cmd_final(args):
         fam = list(pool.map(family, keys))
     returns = sorted(r for r, _ in fam)
     rank = 1 + sum(1 for r in returns if r > m["total_return"])
+    by_combination = {label(k): r for k, (r, _) in zip(keys, fam)}
+    # The primary's neighbours: the plateau it was chosen from. Read P against these.
+    plateau = {label(k): by_combination[label(k)] for k in neighbours(key(c))}
 
     result = {
         "window": [primary["config"]["window_start"], primary["config"]["window_end"]],
@@ -353,6 +360,8 @@ def cmd_final(args):
             "max": returns[-1],
             "primary_rank": rank,
             "busiest_week_any": max(b for _, b in fam),
+            "neighbours_of_primary": plateau,
+            "by_combination": by_combination,
         },
     }
     json.dump(result, open(out, "w"), indent=1)
@@ -361,7 +370,8 @@ def cmd_final(args):
     print(f"other offsets: {', '.join(f'{o}: {pct(r)}' for o, r in offsets.items())} · costs x3: {pct(costly)}")
     print(f"SPY {pct(result['s3_spy'])} · equal weight {pct(result['s3_equal_weight'])}")
     f = result["s4_family"]
-    print(f"family of {f['n']}: min {pct(f['min'])} median {pct(f['median'])} max {pct(f['max'])} · primary ranks {f['primary_rank']}")
+    print(f"grid of {f['n']}: min {pct(f['min'])} median {pct(f['median'])} max {pct(f['max'])} · primary ranks {f['primary_rank']}")
+    print("neighbours of the primary: " + ", ".join(f"{k}: {pct(v)}" for k, v in plateau.items()))
     print(f"wrote {out}")
 
 
