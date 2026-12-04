@@ -20,6 +20,14 @@ pub fn spec() -> StrategySpec {
         id: ID.into(),
         name: "Cross-sectional momentum".into(),
         description: "Rank symbols by their return over the lookback, skipping the most recent sessions; long the top N, optionally short the bottom N, equal weight, rebalanced every N sessions.".into(),
+        steps: vec![
+            "每隔 rebalance_days 个交易日做一次决定；其他日子什么都不做，持仓原样保留。".into(),
+            "调仓日收盘后，对每只有足够历史的票（lookback + skip + 1 根日线）算动量：跳过最近 skip 天，用 skip 天前的收盘价除以再往前 lookback 天的收盘价，减 1。跳过最近一段是因为短期涨跌容易反转。".into(),
+            "按动量从高到低排名。前 top_n 名做多，等权；short_n > 0 时最后 short_n 名做空，等权。".into(),
+            "权重：只做多时每只 gross ÷ top_n；有空头时多空各分 gross 的一半。没进名单的票权重 0，也就是清仓。".into(),
+            "历史不够的票不参与排名；一只都不够时这天不动。".into(),
+        ],
+        reason_help: "reason 形如 mom(126,21) +34.2%, rank 2/10：按 126 天回看、跳过 21 天算出的动量是 +34.2%，在 10 只参与排名的票里排第 2。".into(),
         params: vec![
             param("lookback", "Lookback (sessions)", 126.0, (20.0, 504.0), true, "126 ≈ six months."),
             param("skip", "Skip most recent (sessions)", 21.0, (0.0, 63.0), true, "Leave out the last month: short-term moves tend to reverse."),

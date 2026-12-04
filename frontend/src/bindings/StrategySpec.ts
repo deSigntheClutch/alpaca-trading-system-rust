@@ -4,4 +4,13 @@ import type { ParamSpec } from "./ParamSpec";
 /**
  * `GET /api/portfolio/strategies` row.
  */
-export type StrategySpec = { id: string, name: string, description: string, params: Array<ParamSpec>, };
+export type StrategySpec = { id: string, name: string, description: string, 
+/**
+ * How the strategy decides, one step per line, written for the page's
+ * "how it decides" panel so the explanation lives next to the code.
+ */
+steps: Array<string>, 
+/**
+ * What a target's `reason` text means, so the day panel is readable.
+ */
+reason_help: string, params: Array<ParamSpec>, };

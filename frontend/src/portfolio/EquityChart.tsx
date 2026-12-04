@@ -13,7 +13,7 @@
  * Loaded with `next/dynamic` + `ssr: false` by the page: lightweight-charts draws on
  * a <canvas> and cannot run in the build-time pre-render.
  */
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ColorType,
   LineStyle,
@@ -26,6 +26,7 @@ import {
 
 import type { PortfolioDay } from '@/bindings/PortfolioDay'
 import { ms } from './api'
+import { money, qty as fmtQty } from '@/format'
 
 type Props = {
   days: PortfolioDay[]
@@ -51,6 +52,9 @@ export function EquityChart({ days, startingCash, benchmark, cursor, onHover, on
   const equityRef = useRef<ISeriesApi<'Line'> | null>(null)
   const cueRef = useRef<ISeriesApi<'Histogram'> | null>(null)
   const fillMarkersRef = useRef<SeriesMarker<Time>[]>([])
+  // Hover tooltip: which day and where to draw it. Set from the crosshair handler,
+  // so it is React state and the box is plain JSX rather than hand-built HTML.
+  const [tip, setTip] = useState<{ i: number; x: number; y: number; w: number } | null>(null)
 
   const onHoverRef = useRef(onHover)
   const onClickRef = useRef(onClick)
@@ -124,6 +128,8 @@ export function EquityChart({ days, startingCash, benchmark, cursor, onHover, on
     chart.subscribeCrosshairMove((p) => {
       const i = dayAt(p.time)
       if (i != null) onHoverRef.current(i)
+      if (i != null && p.point) setTip({ i, x: p.point.x, y: p.point.y, w: node.clientWidth })
+      else setTip(null)
     })
     chart.subscribeClick((p) => {
       const i = dayAt(p.time)
@@ -153,16 +159,54 @@ export function EquityChart({ days, startingCash, benchmark, cursor, onHover, on
     if (!day || !equityRef.current || !cueRef.current) return
     const t = toSecs(ms(day.ts))
     cueRef.current.setData([{ time: t, value: 1 }])
-    const marker: SeriesMarker<Time> = { time: t, position: 'belowBar', shape: 'arrowUp', color: '#2962FF', text: '' }
-    // setMarkers wants ascending time; the cursor marker is inserted in place.
-    const all = [...fillMarkersRef.current, marker].sort((a, b) => Number(a.time) - Number(b.time))
-    equityRef.current.setMarkers(all)
+    // The band alone marks the cursor; an extra arrow marker read as a signal.
+    equityRef.current.setMarkers(fillMarkersRef.current)
   }, [days, cursor])
 
+  const tipDay = tip ? days[tip.i] : undefined
+  const prevDay = tip && tip.i > 0 ? days[tip.i - 1] : undefined
+  // Flip the box to the left of the crosshair in the right third of the plot. The
+  // width travels with the tip state: reading the ref during render is forbidden.
+  const flip = tip ? tip.x > tip.w * 0.66 : false
   return (
     <div className="chart-wrap">
       <div ref={el} style={{ width: '100%' }} />
       {watermark && <div className="watermark">{watermark}</div>}
+      {tip && tipDay && (
+        <div
+          className="pf-tip"
+          style={{ left: flip ? undefined : tip.x + 14, right: flip ? tip.w - tip.x + 14 : undefined, top: Math.max(8, tip.y - 20) }}
+        >
+          <div className="pf-tip-head">
+            {new Date(ms(tipDay.ts)).toISOString().slice(0, 10)}
+            {prevDay && (
+              <span className={tipDay.equity >= prevDay.equity ? 'pos' : 'neg'}>
+                {' '}
+                {((tipDay.equity / prevDay.equity - 1) * 100).toFixed(2)}%
+              </span>
+            )}
+          </div>
+          <div>净值 {money(tipDay.equity)}</div>
+          {tipDay.benchmark_equity != null && (
+            <div className="dim">
+              {benchmark ?? 'benchmark'} {money(tipDay.benchmark_equity)}
+            </div>
+          )}
+          <div className="dim">现金 {money(tipDay.cash)} · 仓位 {(tipDay.gross_exposure * 100).toFixed(0)}%</div>
+          {tipDay.fills.length > 0 ? (
+            <ul>
+              {tipDay.fills.map((f, k) => (
+                <li key={k} className={f.side === 'Buy' ? 'pos' : 'neg'}>
+                  {f.side === 'Buy' ? '买' : '卖'} {f.symbol} {fmtQty(f.qty)} @ {money(f.price)}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="dim">当天没有成交</div>
+          )}
+          {tipDay.notes.length > 0 && <div className="dim">收盘决定了 {tipDay.notes.length} 项，见下方 Day</div>}
+        </div>
+      )}
     </div>
   )
 }

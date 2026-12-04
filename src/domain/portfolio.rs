@@ -34,6 +34,11 @@ pub struct StrategySpec {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// How the strategy decides, one step per line, written for the page's
+    /// "how it decides" panel so the explanation lives next to the code.
+    pub steps: Vec<String>,
+    /// What a target's `reason` text means, so the day panel is readable.
+    pub reason_help: String,
     pub params: Vec<ParamSpec>,
 }
 

@@ -239,3 +239,21 @@ details > summary { cursor: pointer; margin: 8px 0 4px; }
 .pf-months td.pf-hit { outline: 2px solid #1a7f37; outline-offset: -2px; font-weight: 600; }
 .pf-day tbody tr { cursor: default; }
 .numfield input[type='checkbox'] { width: auto; margin: 0; }
+
+/* portfolio (#117): legend + hover tooltip + how-it-decides */
+.pf-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: #444; margin: 6px 0 8px; align-items: center; }
+.pf-legend i { display: inline-block; vertical-align: middle; margin-right: 6px; font-style: normal; }
+.pf-lg-line { width: 22px; height: 0; border-top: 2px solid #2962ff; }
+.pf-lg-bench { width: 22px; height: 0; border-top: 1px dashed #999; }
+.pf-lg-dot { width: 18px; height: 18px; line-height: 18px; border-radius: 50%; color: #fff; font-size: 11px; text-align: center; }
+.pf-lg-dot.buy { background: #26a69a; }
+.pf-lg-dot.sell { background: #ef5350; }
+.pf-lg-cue { width: 10px; height: 16px; background: rgba(41, 98, 255, 0.16); border-left: 1px solid rgba(41, 98, 255, 0.5); }
+.chart-wrap { position: relative; }
+.pf-tip { position: absolute; z-index: 5; pointer-events: none; background: #fff; border: 1px solid #ccc; border-radius: 6px; padding: 8px 10px; font-size: 12px; line-height: 1.5; box-shadow: 0 2px 8px rgba(0,0,0,0.12); min-width: 180px; max-width: 280px; }
+.pf-tip-head { font-weight: 600; margin-bottom: 2px; }
+.pf-tip ul { margin: 4px 0 0; padding-left: 14px; }
+.pf-how { margin: 10px 0 18px; }
+.pf-how h4 { margin: 12px 0 4px; font-size: 14px; }
+.pf-how ol { margin: 0; padding-left: 20px; line-height: 1.6; }
+.pf-how p { margin: 4px 0; }

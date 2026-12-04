@@ -77,6 +77,8 @@ export function fixtureStrategies(): StrategySpec[] {
       name: 'Momentum rotation (fixture)',
       description:
         'Every N sessions, hold the top K names by trailing return at equal weight; with shorts on, short the weakest name.',
+      steps: ['Rank the names by trailing return every N sessions.', 'Hold the top K at equal weight; short the weakest when shorts are on.'],
+      reason_help: 'reason reads like "trailing +12.3%, rank 1/4".',
       params: [
         { key: 'lookback', label: 'Lookback', default: 63, min: 5, max: 252, integer: true, help: 'Sessions of trailing return used to rank the names.' },
         { key: 'top_k', label: 'Top K', default: 3, min: 1, max: 20, integer: true, help: 'How many names to hold long.' },
@@ -87,6 +89,8 @@ export function fixtureStrategies(): StrategySpec[] {
       id: 'equal_weight',
       name: 'Equal weight (fixture)',
       description: 'Hold every symbol at the same weight and rebalance back to it every N sessions.',
+      steps: ['Every N sessions, give every symbol the same weight.', 'Let the weights drift in between.'],
+      reason_help: 'reason reads like "equal weight, 1/4".',
       params: [
         { key: 'rebalance_every', label: 'Rebalance every', default: 21, min: 1, max: 126, integer: true, help: 'Sessions between rebalances.' },
       ],

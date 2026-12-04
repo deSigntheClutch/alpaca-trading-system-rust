@@ -21,6 +21,13 @@ pub fn spec() -> StrategySpec {
         id: ID.into(),
         name: "SMA/RSI signal book".into(),
         description: "The composite signal (trend vs SMA20, SMA5/20 momentum, RSI brake) per symbol: Buy and StrongBuy held long at equal weight, Sell and StrongSell short if enabled, Hold flat.".into(),
+        steps: vec![
+            "每隔 rebalance_days 个交易日决定一次（默认每天）。".into(),
+            "每只票取最近 60 根日线算复合分数：趋势 = 收盘价相对 20 日均线的偏离（±8% 为满分）占 40%；动量 = 5 日均线相对 20 日均线（±5% 为满分）占 35%；RSI(14) 反向刹车（越超卖越加分）占 25%。分数在 -1 到 1 之间。".into(),
+            "评级：≥ 0.5 StrongBuy，≥ 0.2 Buy，-0.2 到 0.2 Hold，≤ -0.2 Sell，≤ -0.5 StrongSell。".into(),
+            "Buy / StrongBuy 做多等权；short = 1 时 Sell / StrongSell 做空等权；Hold 权重 0 即清仓。多空都有时各占 gross 一半。".into(),
+        ],
+        reason_help: "reason 形如 score +0.31 (Buy), RSI 55：复合分数 0.31、评级 Buy，当天 RSI 55。".into(),
         params: vec![
             param("gross", "Gross exposure", 1.0, (0.1, 2.0), false, "Split half long, half short when both sides have names."),
             param("short", "Short the Sell names", 0.0, (0.0, 1.0), true, "1 = short Sell/StrongSell names (needs shorts allowed)."),

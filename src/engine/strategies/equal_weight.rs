@@ -15,6 +15,12 @@ pub fn spec() -> StrategySpec {
         id: ID.into(),
         name: "Equal weight".into(),
         description: "Hold every symbol at the same weight and rebalance back to equal every N sessions. The control: anything smarter has to beat this after fees.".into(),
+        steps: vec![
+            "第一天和之后每 rebalance_days 个交易日：有数据的每只票权重 = gross ÷ 票数。".into(),
+            "其余日子不动，让仓位随价格漂移，到下一个调仓日再拉回等权。".into(),
+            "这是对照组：任何更聪明的策略扣完费用后至少要赢过它。".into(),
+        ],
+        reason_help: "reason 形如 equal weight, 1/5 of 100% gross：5 只票各占总敞口 100% 的五分之一。".into(),
         params: vec![
             param("rebalance_days", "Rebalance every (sessions)", 21.0, (1.0, 252.0), true, "21 ≈ monthly, 63 ≈ quarterly."),
             param("gross", "Gross exposure", 1.0, (0.1, 2.0), false, "Sum of weights: 1.0 = fully invested."),

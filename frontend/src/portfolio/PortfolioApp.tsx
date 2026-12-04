@@ -25,6 +25,7 @@ import { date, pct } from '@/format'
 import { fetchRun, fetchStrategies, fetchUniverse, listRuns, ms, runPortfolio, usingFixtures } from './api'
 import { Controls } from './Controls'
 import { DayPanel } from './DayPanel'
+import { HowItDecides } from './HowItDecides'
 import { MetricCards } from './MetricCards'
 import { MonthlyGrid } from './MonthlyGrid'
 import { Scrubber } from './Scrubber'
@@ -203,6 +204,8 @@ export function PortfolioApp() {
             )}
           </div>
 
+          <HowItDecides spec={strategies.find((s) => s.id === cfg.strategy)} cfg={cfg} />
+
           <Section n={2} title="Result" sub="整体结果 · 扣完手续费和滑点" />
           <MetricCards metrics={result.metrics} target={cfg.monthly_target} benchmark={cfg.benchmark} />
           <p className="hint pf-caveats">
@@ -211,11 +214,16 @@ export function PortfolioApp() {
           </p>
 
           <Section n={3} title="Replay" sub="净值曲线 · 鼠标悬停看那一天,点一下钉住,拖动滑条一天天走" />
-          <p className="hint">
-            Blue is equity, dashed grey is {cfg.benchmark ?? 'the benchmark'} bought and held with the same
-            cash. A dot marks a day with fills (the number is how many; green = bought more than sold).
-            {pinned ? ' Cursor pinned: click the chart to follow the mouse again.' : ' Click the chart to pin a day.'}
-          </p>
+          <div className="pf-legend">
+            <span><i className="pf-lg-line" /> 净值</span>
+            <span><i className="pf-lg-bench" /> {cfg.benchmark ?? 'benchmark'} 买入持有，同样的本金</span>
+            <span><i className="pf-lg-dot buy">3</i> 当天成交 3 笔，净买入</span>
+            <span><i className="pf-lg-dot sell">2</i> 当天成交 2 笔，净卖出</span>
+            <span><i className="pf-lg-cue" /> 回放游标：滑条停在的那一天</span>
+            <span className="dim">
+              {pinned ? '已钉住：点图表恢复跟随鼠标' : '悬停看当天，点图表钉住'}
+            </span>
+          </div>
           <EquityChart
             days={days}
             startingCash={cfg.starting_cash}
