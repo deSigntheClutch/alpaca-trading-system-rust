@@ -25,7 +25,10 @@ export function DayPanel({ day, prev, startingCash, benchmark }: Props) {
   const positions = [...day.positions].sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight))
   // Scale the weight bars to the biggest holding of the day, so a 10% name in a
   // ten-name book is still visible.
-  const maxW = Math.max(0.0001, ...positions.map((p) => Math.abs(p.weight)))
+  // Cash is a position too: it gets a row and shares the weight-bar scale, so a
+  // half-invested book visibly shows half its bars in cash.
+  const cashWeight = day.equity > 0 ? day.cash / day.equity : 0
+  const maxW = Math.max(0.0001, Math.abs(cashWeight), ...positions.map((p) => Math.abs(p.weight)))
 
   return (
     <div className="two pf-day">
@@ -110,10 +113,7 @@ export function DayPanel({ day, prev, startingCash, benchmark }: Props) {
         <h3>
           Positions at the close <span className="dim">{positions.length}</span>
         </h3>
-        {positions.length === 0 ? (
-          <p className="hint">All cash: no positions held.</p>
-        ) : (
-          <div className="scroll">
+        <div className="scroll">
             <table>
               <thead>
                 <tr>
@@ -149,10 +149,29 @@ export function DayPanel({ day, prev, startingCash, benchmark }: Props) {
                     <td className={`num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}`}>{signedMoney(p.unrealized_pnl)}</td>
                   </tr>
                 ))}
+                <tr className="pf-cash">
+                  <td>
+                    <strong>Cash</strong>
+                    {positions.length === 0 && <span className="dim"> · no positions held</span>}
+                  </td>
+                  <td className="num"></td>
+                  <td className="num"></td>
+                  <td className="num">{money(day.cash)}</td>
+                  <td>
+                    <span className="pf-wbar">
+                      <span
+                        className={cashWeight >= 0 ? 'pf-wfill cash' : 'pf-wfill short'}
+                        style={{ width: `${(Math.abs(cashWeight) / maxW) * 100}%` }}
+                      />
+                    </span>
+                    {pct(cashWeight, 1)}
+                  </td>
+                  <td className="num"></td>
+                  <td className="num"></td>
+                </tr>
               </tbody>
             </table>
           </div>
-        )}
       </div>
     </div>
   )

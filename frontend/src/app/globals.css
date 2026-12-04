@@ -222,6 +222,13 @@ details > summary { cursor: pointer; margin: 8px 0 4px; }
   background: #f0f0f0; border-radius: 4px; overflow: hidden;
 }
 .pf-wfill { display: block; height: 100%; background: #26a69a; }
+.pf-wfill.cash {
+  background: #9aa4b2;
+}
+.pf-cash td {
+  border-top: 1px solid #ddd;
+  color: #555;
+}
 .pf-wfill.short { background: #ef5350; }
 .pf-log { max-height: 420px; background: #fff; border: 1px solid #eee; border-radius: 10px; }
 
