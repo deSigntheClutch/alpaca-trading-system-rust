@@ -3,7 +3,8 @@
 //! `StrategyContext` and answers with target weights; `engine::portfolio` does the rest.
 //!
 //! A new strategy = a new file here with a `spec()` and a `from_params()`, one line in
-//! `registry()` and one arm in `build()`.
+//! `registry()` and one arm in `build()`. A `from_params()` that can refuse a
+//! combination of params (one knob relative to another) returns a `Result`.
 
 use std::collections::HashMap;
 
@@ -12,10 +13,12 @@ use crate::domain::types::{Bar, Symbol};
 use crate::traits::PortfolioStrategy;
 
 pub mod equal_weight;
+pub mod momentum_rotation;
 pub mod sma_rsi_book;
 pub mod xs_momentum;
 
 pub use equal_weight::EqualWeight;
+pub use momentum_rotation::MomentumRotation;
 pub use sma_rsi_book::SmaRsiBook;
 pub use xs_momentum::XsMomentum;
 
@@ -25,6 +28,7 @@ pub fn registry() -> Vec<StrategySpec> {
         equal_weight::spec(),
         xs_momentum::spec(),
         sma_rsi_book::spec(),
+        momentum_rotation::spec(),
     ]
 }
 
@@ -49,6 +53,7 @@ pub fn build(id: &str, params: &HashMap<String, f64>) -> Result<Built, String> {
         equal_weight::ID => Box::new(EqualWeight::from_params(&filled)),
         xs_momentum::ID => Box::new(XsMomentum::from_params(&filled)),
         sma_rsi_book::ID => Box::new(SmaRsiBook::from_params(&filled)),
+        momentum_rotation::ID => Box::new(MomentumRotation::from_params(&filled)?),
         _ => unreachable!("every registry id has a build arm"),
     };
     Ok((strategy, filled))

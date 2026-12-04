@@ -43,6 +43,8 @@ type Form = {
   benchmark: string
   /** Percent, as typed: "10" means 0.10. */
   target: string
+  /** Fills per calendar week; empty means no cap. */
+  maxWeek: string
 }
 
 const DEFAULT_FORM: Form = {
@@ -57,6 +59,7 @@ const DEFAULT_FORM: Form = {
   short: false,
   benchmark: 'SPY',
   target: '10',
+  maxWeek: '10',
 }
 
 /** Unlisted symbols (no row in `universe.csv`) have an empty sector. */
@@ -118,6 +121,11 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
         if (v < p.min || v > p.max) throw new Error(`${p.label} must be between ${p.min} and ${p.max}`)
         params[p.key] = v
       }
+      let maxWeek: number | undefined
+      if (form.maxWeek.trim() !== '') {
+        maxWeek = num('Max trades / week', form.maxWeek)
+        if (!Number.isInteger(maxWeek) || maxWeek < 1) throw new Error('Max trades / week must be a whole number ≥ 1, or empty for no cap')
+      }
       const req: PortfolioRunRequest = {
         symbols,
         strategy: spec.id,
@@ -133,6 +141,8 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
         min_trade_pct: num('Min trade', form.minTrade) / 100,
         benchmark: form.benchmark.trim().toUpperCase() || null,
         monthly_target: num('Monthly target', form.target) / 100,
+        // Optional in the binding: left out (undefined, dropped by JSON) = no cap.
+        max_trades_per_week: maxWeek,
       }
       setInvalid(null)
       onRun(req)
@@ -252,6 +262,20 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
         <label className="numfield" title="When off, negative weights are clamped to 0">
           <input type="checkbox" checked={form.short} onChange={(e) => set('short', e.target.checked)} />
           Allow shorts
+        </label>
+        <label
+          className="numfield"
+          title="One trade = one fill of one symbol. Counted per calendar week (Mon-Sun). Orders over the cap are dropped by the engine."
+        >
+          Max trades / week
+          <input
+            type="number"
+            min={1}
+            step={1}
+            value={form.maxWeek}
+            onChange={(e) => set('maxWeek', e.target.value)}
+            placeholder="no cap"
+          />
         </label>
       </div>
 

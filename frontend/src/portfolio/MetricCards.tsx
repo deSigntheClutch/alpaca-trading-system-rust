@@ -19,8 +19,18 @@ function Card({ label, value, tone, note }: { label: string; value: string; tone
 
 const sign = (x: number): Tone => (x > 0 ? 'good' : x < 0 ? 'bad' : 'flat')
 
-export function MetricCards({ metrics: m, target, benchmark }: { metrics: PortfolioMetrics; target: number; benchmark: string | null }) {
+type Props = {
+  metrics: PortfolioMetrics
+  target: number
+  benchmark: string | null
+  /** The run's weekly fill cap, `null` when there was none. */
+  maxTradesPerWeek: number | null
+}
+
+export function MetricCards({ metrics: m, target, benchmark, maxTradesPerWeek }: Props) {
   const vsBench = m.benchmark_return != null ? m.total_return - m.benchmark_return : null
+  // Run files older than the field load without it; 0 there means "not measured".
+  const busiest = m.max_trades_in_week ?? 0
   return (
     <div className="cards">
       <Card label="Total return" value={signedPct(m.total_return)} tone={sign(m.total_return)} note="after fees and slippage" />
@@ -67,6 +77,12 @@ export function MetricCards({ metrics: m, target, benchmark }: { metrics: Portfo
         value={`${m.months_hitting_target} / ${m.monthly.length}`}
         tone={m.months_hitting_target > 0 ? 'good' : 'flat'}
         note={`best ${signedPct(m.best_month)} · worst ${signedPct(m.worst_month)}`}
+      />
+      <Card
+        label="Busiest week"
+        value={busiest > 0 ? `${busiest} fills` : 'n/a'}
+        tone="flat"
+        note={maxTradesPerWeek != null ? `cap ${maxTradesPerWeek} per week` : 'no cap'}
       />
     </div>
   )

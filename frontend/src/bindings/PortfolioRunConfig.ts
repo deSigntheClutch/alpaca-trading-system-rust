@@ -13,6 +13,11 @@ params: { [key in string]?: number }, symbols: Array<string>,
  */
 skipped_symbols: Array<string>, starting_cash: number, fee_bps: number, slippage_bps: number, max_gross: number, allow_short: boolean, min_trade_pct: number, benchmark: string | null, monthly_target: number, 
 /**
+ * Echo of `PortfolioRunRequest::max_trades_per_week`. `#[serde(default)]` so run
+ * files written before the cap existed still load (as `None`).
+ */
+max_trades_per_week: number | null, 
+/**
  * First and last decision day, `YYYY-MM-DD`.
  */
 window_start: string, window_end: string, git_sha: string, };

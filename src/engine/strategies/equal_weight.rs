@@ -94,6 +94,7 @@ mod tests {
             positions: &positions,
             equity: 1.0,
             day_index,
+            max_gross: 1.0,
         };
         let book = s.targets(&ctx(5)).unwrap();
         assert_eq!(book.len(), 2);

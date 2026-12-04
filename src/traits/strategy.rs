@@ -27,6 +27,10 @@ pub struct StrategyContext<'a> {
     pub equity: f64,
     /// 0 on the first decision day, +1 per session since. For "rebalance every N".
     pub day_index: usize,
+    /// The run's cap on Σ|weight| (`PortfolioConfig::max_gross`). The engine scales a
+    /// book above it down as a whole, so a strategy that keeps some weights exactly
+    /// as they are must size its other targets inside this budget.
+    pub max_gross: f64,
 }
 
 /// One line of the target book: `weight` is the fraction of equity to hold in
@@ -47,4 +51,10 @@ pub trait PortfolioStrategy: Send + Sync {
     /// The **whole** target book for today, or `None` to leave positions as they
     /// are. A symbol missing from `Some(book)` has target weight 0: it gets closed.
     fn targets(&self, ctx: &StrategyContext) -> Option<Vec<Target>>;
+    /// Symbols the strategy must be able to see whatever the universe is (a regime
+    /// filter's index, say). The web handler refuses a run whose symbol list lacks
+    /// one, instead of letting the strategy silently decide without it.
+    fn required_symbols(&self) -> Vec<Symbol> {
+        Vec::new()
+    }
 }

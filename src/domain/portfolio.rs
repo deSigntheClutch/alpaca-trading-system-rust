@@ -92,6 +92,11 @@ pub struct PortfolioRunRequest {
     /// reached it. Display only, nothing in the engine reads it.
     #[serde(default = "default_monthly_target")]
     pub monthly_target: f64,
+    /// At most this many fills (one fill = one operation) per ISO week; orders over
+    /// the cap are dropped with a note. `None` = no cap.
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_trades_per_week: Option<u32>,
 }
 
 fn default_min_trade_pct() -> f64 {
@@ -122,6 +127,10 @@ pub struct PortfolioRunConfig {
     pub min_trade_pct: f64,
     pub benchmark: Option<String>,
     pub monthly_target: f64,
+    /// Echo of `PortfolioRunRequest::max_trades_per_week`. `#[serde(default)]` so run
+    /// files written before the cap existed still load (as `None`).
+    #[serde(default)]
+    pub max_trades_per_week: Option<u32>,
     /// First and last decision day, `YYYY-MM-DD`.
     pub window_start: String,
     pub window_end: String,
@@ -223,6 +232,10 @@ pub struct PortfolioMetrics {
     pub worst_month: f64,
     /// Months whose `ret >= monthly_target`, out of `monthly.len()`.
     pub months_hitting_target: u32,
+    /// Fills in the busiest ISO week of the run (0 when nothing filled), to check a
+    /// weekly trade cap against. 0 when read from a run file older than the field.
+    #[serde(default)]
+    pub max_trades_in_week: u32,
 }
 
 /// `GET /api/portfolio/runs/{id}` and the file in `data/portfolio/`.

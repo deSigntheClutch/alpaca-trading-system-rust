@@ -62,7 +62,7 @@ use alpaca_trading_system::infra::{AnthropicClient, Claude, NoLlm, SONNET};
 use alpaca_trading_system::infra::{
     BacktestStore, BarFileStore, FileBars, PortfolioStore, ReportStore,
 };
-use alpaca_trading_system::traits::LlmClient;
+use alpaca_trading_system::traits::{LlmClient, PortfolioStrategy};
 use axum::http::StatusCode;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -700,7 +700,26 @@ fn validate_portfolio(req: &PortfolioRunRequest) -> Result<Vec<String>, ApiError
     if !req.monthly_target.is_finite() {
         return fail("monthly_target must be a number".into());
     }
+    if let Some(n) = req.max_trades_per_week {
+        if !(1..=1000).contains(&n) {
+            return fail("max_trades_per_week must be between 1 and 1000".into());
+        }
+    }
     Ok(symbols)
+}
+
+/// A symbol the strategy reads regardless of the universe (a regime index) must be in
+/// the list; without it the strategy would decide on missing data (momentum_rotation
+/// would sit in cash the whole run). The 400 message, or `None` when all are there.
+fn missing_required(strategy: &dyn PortfolioStrategy, symbols: &[String]) -> Option<String> {
+    let need = strategy
+        .required_symbols()
+        .into_iter()
+        .find(|need| !symbols.iter().any(|s| s == need.as_str()))?;
+    Some(format!(
+        "strategy {} needs {need} in the symbols list (it reads that symbol's bars whatever the universe is; add it, or change the params that use it)",
+        strategy.id()
+    ))
 }
 
 /// Run a portfolio backtest to completion and return it. It is pure CPU over bar
@@ -713,6 +732,9 @@ async fn post_portfolio_run(
     let symbols = validate_portfolio(&req)?;
     let (strategy, params) = strategies::build(&req.strategy, &req.params)
         .map_err(|e| bad(StatusCode::BAD_REQUEST, e))?;
+    if let Some(msg) = missing_required(strategy.as_ref(), &symbols) {
+        return Err(bad(StatusCode::BAD_REQUEST, msg));
+    }
     let window = parse_window(req.days, req.start.as_deref(), req.end.as_deref())?;
     let benchmark = req
         .benchmark
@@ -727,6 +749,7 @@ async fn post_portfolio_run(
         allow_short: req.allow_short,
         min_trade_pct: req.min_trade_pct,
         monthly_target: req.monthly_target,
+        max_trades_per_week: req.max_trades_per_week,
     };
 
     let result = tokio::task::spawn_blocking(move || -> Result<PortfolioResult, ApiError> {
@@ -772,6 +795,7 @@ async fn post_portfolio_run(
                 min_trade_pct: cfg.min_trade_pct,
                 benchmark,
                 monthly_target: cfg.monthly_target,
+                max_trades_per_week: cfg.max_trades_per_week,
                 window_start: backtest::day_string(run.window.0),
                 window_end: backtest::day_string(run.window.1),
                 git_sha: backtest::git_sha().to_string(),
@@ -816,5 +840,66 @@ async fn get_portfolio_run(
         Ok(Some(r)) => Ok(Json(r)),
         Ok(None) => Err(bad(StatusCode::NOT_FOUND, "no such run")),
         Err(e) => Err(bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(extra: Value) -> PortfolioRunRequest {
+        let mut v = json!({
+            "symbols": ["aapl", "SPY"],
+            "strategy": "momentum_rotation",
+            "starting_cash": 100000.0,
+            "fee_bps": 5.0,
+            "slippage_bps": 5.0,
+            "max_gross": 1.0,
+            "allow_short": false,
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn max_trades_per_week_must_be_1_to_1000_when_given() {
+        assert!(
+            validate_portfolio(&request(json!({}))).is_ok(),
+            "absent = no cap"
+        );
+        for ok in [1, 10, 1000] {
+            let r = request(json!({ "max_trades_per_week": ok }));
+            assert!(validate_portfolio(&r).is_ok(), "{ok}");
+        }
+        for out in [0, 1001] {
+            let r = request(json!({ "max_trades_per_week": out }));
+            let (status, body) = validate_portfolio(&r).unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body.0["error"], "max_trades_per_week must be between 1 and 1000",
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_strategy_that_needs_spy_is_refused_without_it() {
+        let (s, _) = strategies::build("momentum_rotation", &HashMap::new()).unwrap();
+        let syms = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let msg = missing_required(s.as_ref(), &syms(&["AAPL", "MSFT"])).unwrap();
+        assert!(
+            msg.starts_with("strategy momentum_rotation needs SPY in the symbols list"),
+            "{msg}"
+        );
+        assert_eq!(missing_required(s.as_ref(), &syms(&["AAPL", "SPY"])), None);
+        // Regime filter off: SPY is not required.
+        let off = HashMap::from([("regime_sma".to_string(), 0.0)]);
+        let (s, _) = strategies::build("momentum_rotation", &off).unwrap();
+        assert_eq!(missing_required(s.as_ref(), &syms(&["AAPL"])), None);
+        // The normalised list from validate_portfolio is what gets checked.
+        let symbols = validate_portfolio(&request(json!({}))).unwrap();
+        assert_eq!(symbols, ["AAPL", "SPY"]);
     }
 }

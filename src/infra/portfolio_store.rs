@@ -130,6 +130,7 @@ mod tests {
                 min_trade_pct: 0.005,
                 benchmark: Some("SPY".into()),
                 monthly_target: 0.1,
+                max_trades_per_week: None,
                 window_start: "2025-01-02".into(),
                 window_end: "2025-12-31".into(),
                 git_sha: "abc".into(),
@@ -152,6 +153,7 @@ mod tests {
                 best_month: 0.0,
                 worst_month: 0.0,
                 months_hitting_target: 0,
+                max_trades_in_week: 0,
             },
         }
     }
@@ -184,6 +186,35 @@ mod tests {
         assert!(store.read("missing").unwrap().is_none());
         assert!(store.read("../etc/passwd").unwrap().is_none());
         assert!(store.write(&result("../x", 3, 0.0)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_file_from_before_the_weekly_cap_still_loads() {
+        // #119 added config.max_trades_per_week and metrics.max_trades_in_week; a file
+        // written before has neither key.
+        let dir = std::env::temp_dir().join(format!("pf-store-old-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut v = serde_json::to_value(result("run_old", 1, 0.03)).unwrap();
+        v["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_trades_per_week")
+            .unwrap();
+        v["metrics"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_trades_in_week")
+            .unwrap();
+        fs::write(dir.join("run_old.json"), serde_json::to_vec(&v).unwrap()).unwrap();
+
+        let store = PortfolioStore::new(&dir);
+        let old = store.read("run_old").unwrap().unwrap();
+        assert_eq!(old.config.max_trades_per_week, None);
+        assert_eq!(old.metrics.max_trades_in_week, 0);
+        assert_eq!(old, result("run_old", 1, 0.03));
+        assert_eq!(store.list().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -18,4 +18,9 @@ turnover: number, avg_gross_exposure: number, benchmark_return: number | null, m
 /**
  * Months whose `ret >= monthly_target`, out of `monthly.len()`.
  */
-months_hitting_target: number, };
+months_hitting_target: number, 
+/**
+ * Fills in the busiest ISO week of the run (0 when nothing filled), to check a
+ * weekly trade cap against. 0 when read from a run file older than the field.
+ */
+max_trades_in_week: number, };

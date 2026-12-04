@@ -169,6 +169,7 @@ mod tests {
             positions: &positions,
             equity: 1.0,
             day_index,
+            max_gross: 1.0,
         };
 
         let book = s(1, 1).targets(&ctx(0)).unwrap();

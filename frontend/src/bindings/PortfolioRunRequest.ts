@@ -42,4 +42,9 @@ benchmark: string | null,
  * The monthly return the owner is aiming for; metrics count the months that
  * reached it. Display only, nothing in the engine reads it.
  */
-monthly_target: number, };
+monthly_target: number, 
+/**
+ * At most this many fills (one fill = one operation) per ISO week; orders over
+ * the cap are dropped with a note. `None` = no cap.
+ */
+max_trades_per_week?: number, };
