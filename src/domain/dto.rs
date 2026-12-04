@@ -179,6 +179,10 @@ pub struct DayRecord {
 #[ts(export, export_to = "frontend/src/bindings/")]
 pub struct Trade {
     pub symbol: String,
+    /// "long" | "short". A short lot opens on a sell and closes on a buy (#117).
+    /// Runs written before the field existed were long-only, hence the default.
+    #[serde(default = "long_side")]
+    pub side: String,
     pub entry_ts: i64,
     pub entry_price: f64,
     pub exit_ts: Option<i64>,
@@ -191,6 +195,10 @@ pub struct Trade {
     pub fees: f64,
     pub entry_reason: String,
     pub exit_reason: String,
+}
+
+fn long_side() -> String {
+    "long".to_string()
 }
 
 /// The summary cards. Computed by `engine::metrics::summarize` from the equity curve,

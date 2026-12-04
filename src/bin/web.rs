@@ -21,6 +21,13 @@
 //! read **as of that morning** against the bar files — the replay behind the page's
 //! date box. `GET /api/reports`, `/api/reports/latest`, `/api/reports/{date}` serve
 //! the written reports. Everything here reads files; nothing fetches.
+//!
+//! Portfolio backtest (#117): `GET /api/portfolio/strategies` (the registry, so the
+//! page builds its form from it), `GET /api/portfolio/universe` (every symbol with a
+//! daily bar file, joined with `config/universe.csv`), `POST /api/portfolio/run`
+//! (runs synchronously on a blocking thread, persists, returns the whole
+//! `PortfolioResult`), `GET /api/portfolio/runs` and `/api/portfolio/runs/{id}`. Pure
+//! engine over bar files: no model, no broker, nothing that costs money.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -39,14 +46,22 @@ use std::sync::Arc;
 use alpaca_trading_system::domain::dto::{
     Arm, BacktestResult, EventRow, RunConfig, RunRequest, RunState, RunStatus, RunSummary,
 };
+use alpaca_trading_system::domain::portfolio::{
+    PortfolioResult, PortfolioRunConfig, PortfolioRunRequest, PortfolioRunSummary, StrategySpec,
+    UniverseSymbol,
+};
 use alpaca_trading_system::domain::report::{MorningReport, Regime, Screen};
 use alpaca_trading_system::domain::types::{Bar, Symbol, Timeframe};
 use alpaca_trading_system::domain::universe::Universe;
 use alpaca_trading_system::engine::backtest::{self, BacktestConfig, RunStamp, Window};
+use alpaca_trading_system::engine::portfolio::{self, PortfolioConfig};
 use alpaca_trading_system::engine::regime;
 use alpaca_trading_system::engine::screener::{self, ScreenerConfig};
+use alpaca_trading_system::engine::strategies;
 use alpaca_trading_system::infra::{AnthropicClient, Claude, NoLlm, SONNET};
-use alpaca_trading_system::infra::{BacktestStore, BarFileStore, FileBars, ReportStore};
+use alpaca_trading_system::infra::{
+    BacktestStore, BarFileStore, FileBars, PortfolioStore, ReportStore,
+};
 use alpaca_trading_system::traits::LlmClient;
 use axum::http::StatusCode;
 use chrono::NaiveDate;
@@ -60,6 +75,8 @@ use serde_json::{json, Value};
 struct Paths {
     /// Directory of run files (`BacktestStore`).
     backtest: String,
+    /// Directory of portfolio run files (`PortfolioStore`).
+    portfolio: String,
     events: String,
     bars: String,
     reports: String,
@@ -108,6 +125,8 @@ async fn main() -> anyhow::Result<()> {
 
     let paths = Paths {
         backtest: std::env::var("BACKTEST_STORE").unwrap_or_else(|_| "data/backtests".into()),
+        portfolio: std::env::var("PORTFOLIO_STORE")
+            .unwrap_or_else(|_| alpaca_trading_system::infra::portfolio_store::DEFAULT_DIR.into()),
         events: std::env::var("EVENTS_PATH").unwrap_or_else(|_| "events.jsonl".into()),
         bars: std::env::var("BAR_STORE").unwrap_or_else(|_| "data/bars".into()),
         reports: std::env::var("REPORT_STORE").unwrap_or_else(|_| "data/reports".into()),
@@ -124,6 +143,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/backtest/runs", get(get_runs))
         .route("/api/backtest/runs/{id}", get(get_run))
         .route("/api/backtest/runs/{id}/status", get(get_run_status))
+        .route("/api/portfolio/strategies", get(get_portfolio_strategies))
+        .route("/api/portfolio/universe", get(get_portfolio_universe))
+        .route("/api/portfolio/run", post(post_portfolio_run))
+        .route("/api/portfolio/runs", get(get_portfolio_runs))
+        .route("/api/portfolio/runs/{id}", get(get_portfolio_run))
         .route("/api/events", get(get_events))
         .route("/api/bars/{symbol}", get(get_bars))
         .route("/api/screen", get(get_screen))
@@ -146,7 +170,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "dashboard API listening (read-only)");
     println!(
-        "dashboard API : http://{addr}  (GET /api/backtest, POST /api/backtest/run, /api/events, /api/bars/{{symbol}})"
+        "dashboard API : http://{addr}  (GET /api/backtest, POST /api/backtest/run, POST /api/portfolio/run, /api/portfolio/{{strategies,universe,runs}}, /api/events, /api/bars/{{symbol}})"
     );
     axum::serve(listener, app).await?;
     Ok(())
@@ -316,8 +340,14 @@ fn estimate_calls(req: &RunRequest, window: Window) -> usize {
     req.symbols.len() * days * req.arm.calls_per_day(1)
 }
 
-fn parse_window(req: &RunRequest) -> Result<Window, ApiError> {
-    match (req.days, &req.start, &req.end) {
+/// The run window from a request's `days` or `start`/`end` (`YYYY-MM-DD`, end
+/// inclusive). Shared by the single-symbol and the portfolio run endpoints.
+fn parse_window(
+    days: Option<usize>,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<Window, ApiError> {
+    match (days, start, end) {
         (Some(d), None, None) if (1..=5000).contains(&d) => Ok(Window::Days(d)),
         (Some(_), None, None) => Err(bad(StatusCode::BAD_REQUEST, "days must be 1..=5000")),
         (None, Some(s), Some(e)) => {
@@ -377,7 +407,7 @@ async fn post_run(
             "starting_cash must be positive",
         ));
     }
-    let window = parse_window(&req)?;
+    let window = parse_window(req.days, req.start.as_deref(), req.end.as_deref())?;
 
     let (model, model_id, adapter) = match req.arm {
         Arm::Rule => (Model::None, String::new(), String::new()),
@@ -585,5 +615,206 @@ async fn get_run(
     match BacktestStore::new(&s.paths.backtest).read(&id) {
         Ok(Some(r)) => Ok(Json(r.results)),
         _ => Err(bad(StatusCode::NOT_FOUND, "no such run")),
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Portfolio backtest API (#117)
+
+async fn get_portfolio_strategies() -> Json<Vec<StrategySpec>> {
+    Json(strategies::registry())
+}
+
+/// Every symbol with a daily bar file, sorted, with its name and sector from the
+/// universe file (empty when it is not listed there) and its stored span.
+async fn get_portfolio_universe(
+    State(p): State<Paths>,
+) -> Result<Json<Vec<UniverseSymbol>>, ApiError> {
+    tokio::task::spawn_blocking(move || universe_rows(&p))
+        .await
+        .map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+        .map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, format!("bar store: {e}")))
+}
+
+fn universe_rows(p: &Paths) -> std::io::Result<Vec<UniverseSymbol>> {
+    let store = BarFileStore::new(&p.bars);
+    let universe = Universe::load(&p.universe)
+        .map_err(|e| tracing::warn!(error = %e, "universe file unreadable; names left empty"))
+        .ok();
+    let mut out = Vec::new();
+    for sym in store.list_symbols(Timeframe::Day1)? {
+        // The sidecar knows the span; without one, read the file.
+        let span = match store.meta(&sym, Timeframe::Day1) {
+            Some(m) => Some((m.first_ts, m.last_ts)),
+            None => {
+                let bars = store.read_all(&sym, Timeframe::Day1)?;
+                bars.first().zip(bars.last()).map(|(a, b)| (a.ts, b.ts))
+            }
+        };
+        let Some((first, last)) = span else { continue }; // empty file
+        let inst = universe.as_ref().and_then(|u| u.get(&sym));
+        out.push(UniverseSymbol {
+            symbol: sym.to_string(),
+            name: inst.map(|i| i.name.clone()).unwrap_or_default(),
+            sector: inst.map(|i| i.sector.clone()).unwrap_or_default(),
+            first_day: backtest::day_string(first),
+            last_day: backtest::day_string(last),
+        });
+    }
+    Ok(out)
+}
+
+/// Check what the engine cannot: shapes and ranges of the request. Returns the
+/// symbol list normalised (trimmed, upper-case, deduplicated, in request order).
+fn validate_portfolio(req: &PortfolioRunRequest) -> Result<Vec<String>, ApiError> {
+    let mut symbols: Vec<String> = Vec::new();
+    for s in &req.symbols {
+        let s = s.trim().to_ascii_uppercase();
+        if !s.is_empty() && !symbols.contains(&s) {
+            symbols.push(s);
+        }
+    }
+    let fail = |msg: String| Err(bad(StatusCode::BAD_REQUEST, msg));
+    if symbols.is_empty() {
+        return fail("at least one symbol".into());
+    }
+    if symbols.len() > 1000 {
+        return fail("at most 1000 symbols".into());
+    }
+    if !req.starting_cash.is_finite() || req.starting_cash <= 0.0 {
+        return fail("starting_cash must be positive".into());
+    }
+    if !(0.1..=3.0).contains(&req.max_gross) {
+        return fail("max_gross must be between 0.1 and 3.0".into());
+    }
+    for (name, v, max) in [
+        ("fee_bps", req.fee_bps, 1000.0),
+        ("slippage_bps", req.slippage_bps, 1000.0),
+        ("min_trade_pct", req.min_trade_pct, 0.5),
+    ] {
+        if !(0.0..=max).contains(&v) {
+            return fail(format!("{name} must be between 0 and {max}"));
+        }
+    }
+    if !req.monthly_target.is_finite() {
+        return fail("monthly_target must be a number".into());
+    }
+    Ok(symbols)
+}
+
+/// Run a portfolio backtest to completion and return it. It is pure CPU over bar
+/// files (no model calls), a few hundred milliseconds for a large universe, so it
+/// runs on a blocking thread and the page simply awaits the response.
+async fn post_portfolio_run(
+    State(p): State<Paths>,
+    Json(req): Json<PortfolioRunRequest>,
+) -> Result<Json<PortfolioResult>, ApiError> {
+    let symbols = validate_portfolio(&req)?;
+    let (strategy, params) = strategies::build(&req.strategy, &req.params)
+        .map_err(|e| bad(StatusCode::BAD_REQUEST, e))?;
+    let window = parse_window(req.days, req.start.as_deref(), req.end.as_deref())?;
+    let benchmark = req
+        .benchmark
+        .as_deref()
+        .map(|b| b.trim().to_ascii_uppercase())
+        .filter(|b| !b.is_empty());
+    let cfg = PortfolioConfig {
+        starting_cash: req.starting_cash,
+        fee_bps: req.fee_bps,
+        slippage_bps: req.slippage_bps,
+        max_gross: req.max_gross,
+        allow_short: req.allow_short,
+        min_trade_pct: req.min_trade_pct,
+        monthly_target: req.monthly_target,
+    };
+
+    let result = tokio::task::spawn_blocking(move || -> Result<PortfolioResult, ApiError> {
+        let io =
+            |e: std::io::Error| bad(StatusCode::INTERNAL_SERVER_ERROR, format!("bar store: {e}"));
+        // The file store only: a symbol with no file is an empty series, which the
+        // engine reports as skipped. Nothing here can fetch or trade.
+        let store = BarFileStore::new(&p.bars);
+        let mut bars = HashMap::with_capacity(symbols.len());
+        for s in &symbols {
+            let sym = Symbol::from(s.as_str());
+            let series = store.read_all(&sym, Timeframe::Day1).map_err(io)?;
+            bars.insert(sym, series);
+        }
+        let bench_bars = match &benchmark {
+            Some(b) => store
+                .read_all(&Symbol::from(b.as_str()), Timeframe::Day1)
+                .map_err(io)?,
+            None => Vec::new(),
+        };
+        let bench = (!bench_bars.is_empty()).then_some(bench_bars.as_slice());
+
+        let run = portfolio::run_portfolio(&bars, strategy.as_ref(), &cfg, window, bench);
+        if run.days.is_empty() {
+            return Err(bad(
+                StatusCode::BAD_REQUEST,
+                "none of the symbols has a daily bar in that window",
+            ));
+        }
+        let result = PortfolioResult {
+            run_id: backtest::new_run_id(),
+            created_at: chrono::Utc::now().timestamp_millis(),
+            config: PortfolioRunConfig {
+                strategy: strategy.id().to_string(),
+                params,
+                symbols,
+                skipped_symbols: run.skipped_symbols,
+                starting_cash: cfg.starting_cash,
+                fee_bps: cfg.fee_bps,
+                slippage_bps: cfg.slippage_bps,
+                max_gross: cfg.max_gross,
+                allow_short: cfg.allow_short,
+                min_trade_pct: cfg.min_trade_pct,
+                benchmark,
+                monthly_target: cfg.monthly_target,
+                window_start: backtest::day_string(run.window.0),
+                window_end: backtest::day_string(run.window.1),
+                git_sha: backtest::git_sha().to_string(),
+            },
+            days: run.days,
+            trades: run.trades,
+            metrics: run.metrics,
+        };
+        if let Err(e) = PortfolioStore::new(&p.portfolio).write(&result) {
+            tracing::warn!(error = %e, run = %result.run_id, "could not persist portfolio run");
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    tracing::info!(
+        run = %result.run_id,
+        strategy = %result.config.strategy,
+        days = result.days.len(),
+        total_return = result.metrics.total_return,
+        "portfolio run done"
+    );
+    Ok(Json(result))
+}
+
+async fn get_portfolio_runs(State(p): State<Paths>) -> Json<Vec<PortfolioRunSummary>> {
+    Json(
+        PortfolioStore::new(&p.portfolio)
+            .list()
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "could not list portfolio runs");
+                Vec::new()
+            }),
+    )
+}
+
+async fn get_portfolio_run(
+    State(p): State<Paths>,
+    Path(id): Path<String>,
+) -> Result<Json<PortfolioResult>, ApiError> {
+    match PortfolioStore::new(&p.portfolio).read(&id) {
+        Ok(Some(r)) => Ok(Json(r)),
+        Ok(None) => Err(bad(StatusCode::NOT_FOUND, "no such run")),
+        Err(e) => Err(bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
 }

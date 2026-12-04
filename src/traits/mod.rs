@@ -12,6 +12,7 @@ pub mod llm;
 pub mod market;
 pub mod news;
 pub mod store;
+pub mod strategy;
 
 pub use broker::Broker;
 pub use fundamentals::FundamentalSource;
@@ -19,3 +20,4 @@ pub use llm::{LlmClient, LlmReply};
 pub use market::{BarSource, MarketStream};
 pub use news::NewsSource;
 pub use store::Store;
+pub use strategy::{PortfolioStrategy, StrategyContext, Target};

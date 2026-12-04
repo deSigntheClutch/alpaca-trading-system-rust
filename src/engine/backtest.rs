@@ -85,7 +85,7 @@ impl RunStamp {
 
 /// `run_<UTC timestamp>_<nanos>`: sortable, unique enough for one machine, and
 /// readable in a directory listing. No extra crate for a random id.
-fn new_run_id() -> String {
+pub fn new_run_id() -> String {
     let now = chrono::Utc::now();
     format!(
         "run_{}_{:06x}",
@@ -576,7 +576,8 @@ pub async fn run_many<B: BarSource, L: LlmClient>(
     Ok(out)
 }
 
-fn day_string(ts_millis: i64) -> String {
+/// `YYYY-MM-DD` (UTC) of an epoch-millis session; empty if out of range.
+pub fn day_string(ts_millis: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ts_millis)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default()

@@ -7,7 +7,12 @@
  * lots produces three rows sharing an `exit_ts`. An open lot has `exit_* = None`
  * and a `pnl` marked at the last close.
  */
-export type Trade = { symbol: string, entry_ts: bigint, entry_price: number, exit_ts: bigint | null, exit_price: number | null, qty: number, 
+export type Trade = { symbol: string, 
+/**
+ * "long" | "short". A short lot opens on a sell and closes on a buy (#117).
+ * Runs written before the field existed were long-only, hence the default.
+ */
+side: string, entry_ts: bigint, entry_price: number, exit_ts: bigint | null, exit_price: number | null, qty: number, 
 /**
  * Net of fees on both legs.
  */

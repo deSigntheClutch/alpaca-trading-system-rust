@@ -187,3 +187,48 @@ details > summary { cursor: pointer; margin: 8px 0 4px; }
 .nav a { padding: 6px 12px; border-radius: 8px; color: #444; text-decoration: none; font-size: 13.5px; }
 .nav a:hover { background: #f4f6ff; }
 .nav a.on { background: #2962ff; color: #fff; }
+
+/* portfolio (#117) */
+.pf-top { align-items: flex-start; }
+.pf-symbols { flex: 1; display: flex; flex-direction: column; gap: 6px; min-width: 260px; }
+.pf-textarea {
+  width: 100%; padding: 6px 8px; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  border: 1px solid #d5d5d5; border-radius: 6px; resize: vertical;
+}
+.pf-universe { gap: 8px; }
+.pf-select, .pf-bench { padding: 5px 8px; font-size: 13px; border: 1px solid #d5d5d5; border-radius: 6px; background: #fff; }
+.pf-bench { width: 80px; text-transform: uppercase; }
+.pf-desc { margin: 0; flex-basis: 100%; padding-left: 98px; font-size: 12px; }
+.pf-runs { margin-top: 6px; }
+.pf-runs-list { max-height: 240px; }
+.pf-caveats { font-size: 12px; margin-top: -6px; }
+
+.pf-scrub {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: #fff; border: 1px solid #e6e6e6; border-radius: 10px; padding: 8px 12px; margin: 8px 0 4px;
+}
+.pf-range { flex: 1; min-width: 200px; accent-color: #2962ff; }
+.pf-play { min-width: 84px; }
+.pf-scrub-date { font-variant-numeric: tabular-nums; }
+
+.pf-day .pane { min-width: 0; }
+.pf-chip { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; background: #f4f4f4; }
+.pf-notes { margin: 4px 0 12px; padding-left: 18px; font-size: 13px; }
+.pf-notes li { margin: 2px 0; }
+.pf-reason { white-space: normal; min-width: 180px; color: #555; font-size: 12px; }
+.pf-short { margin-left: 6px; font-size: 11px; padding: 0 6px; }
+.pf-wbar {
+  display: inline-block; width: 56px; height: 8px; margin-right: 6px; vertical-align: middle;
+  background: #f0f0f0; border-radius: 4px; overflow: hidden;
+}
+.pf-wfill { display: block; height: 100%; background: #26a69a; }
+.pf-wfill.short { background: #ef5350; }
+.pf-log { max-height: 420px; background: #fff; border: 1px solid #eee; border-radius: 10px; }
+
+.pf-months { background: #fff; border: 1px solid #eee; border-radius: 10px; }
+.pf-months td, .pf-months th { text-align: right; font-variant-numeric: tabular-nums; }
+.pf-months td:first-child, .pf-months th:first-child { text-align: left; }
+.pf-months tbody tr { cursor: default; }
+.pf-months td.pf-hit { outline: 2px solid #1a7f37; outline-offset: -2px; font-weight: 600; }
+.pf-day tbody tr { cursor: default; }
+.numfield input[type='checkbox'] { width: auto; margin: 0; }
