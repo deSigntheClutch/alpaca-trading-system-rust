@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use crate::domain::dto::{Metrics, Trade};
 use crate::domain::types::Side;
-use crate::engine::backtest::Fill;
+use crate::engine::backtest::{day_string, Fill};
 
 /// Trading sessions per year, for annualising daily Sharpe.
 pub const SESSIONS_PER_YEAR: f64 = 252.0;
@@ -65,6 +65,7 @@ pub fn pair_trades(
                     let pnl = (f.price - lot.entry_price) * take - fees;
                     trades.push(Trade {
                         symbol: symbol.to_string(),
+                        side: "long".to_string(),
                         entry_ts: lot.entry_ts,
                         entry_price: lot.entry_price,
                         exit_ts: Some(f.ts),
@@ -91,6 +92,7 @@ pub fn pair_trades(
         let pnl = (last_close - lot.entry_price) * lot.remaining - fees;
         trades.push(Trade {
             symbol: symbol.to_string(),
+            side: "long".to_string(),
             entry_ts: lot.entry_ts,
             entry_price: lot.entry_price,
             exit_ts: None,
@@ -103,6 +105,201 @@ pub fn pair_trades(
             exit_reason: format!("open at {last_ts}: marked at the last close"),
         });
     }
+    trades
+}
+
+// ---- Signed lots (portfolio backtest, #117) ------------------------------------------
+
+/// Quantities below this are treated as zero: f64 share arithmetic leaves dust.
+const QTY_EPS: f64 = 1e-9;
+
+/// One execution for `LotBook`: `qty` is **signed** (a buy is positive, a sell or a
+/// short sale negative), `price` already carries slippage, `fee` is the cash fee.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignedFill {
+    pub ts: i64,
+    pub qty: f64,
+    pub price: f64,
+    pub fee: f64,
+    /// Why the order existed; becomes the entry or exit reason of the lots it touches.
+    pub reason: String,
+}
+
+/// One open lot on either side. `opened`/`remaining` are positive share counts.
+#[derive(Debug, Clone)]
+struct SignedLot {
+    long: bool,
+    entry_ts: i64,
+    entry_price: f64,
+    opened: f64,
+    remaining: f64,
+    entry_fee: f64,
+    entry_reason: String,
+}
+
+/// Per-symbol FIFO lots that may be long **or** short, kept up to date one fill at a
+/// time so the engine can read the average cost every day and the closed trades fall
+/// out as they happen. Same rules as `pair_trades`, extended to shorts:
+///
+/// - a fill in the direction of the position (or from flat) opens a lot;
+/// - an opposite fill closes lots oldest-first, and whatever is left of it opens a
+///   lot the other way (a long flipped straight to a short);
+/// - long pnl = (exit − entry)·qty − fees, short pnl = (entry − exit)·qty − fees;
+///   the entry fee is prorated over the lot, the exit fee over the fill.
+#[derive(Debug, Clone)]
+pub struct LotBook {
+    symbol: String,
+    lots: std::collections::VecDeque<SignedLot>,
+}
+
+impl LotBook {
+    pub fn new(symbol: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            lots: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Signed open quantity: the sum of the open lots.
+    pub fn open_qty(&self) -> f64 {
+        self.lots
+            .iter()
+            .map(|l| if l.long { l.remaining } else { -l.remaining })
+            .sum()
+    }
+
+    /// Average entry price of the open lots, weighted by what is left of each;
+    /// 0 when flat. Excludes fees, like a broker's average cost.
+    pub fn avg_cost(&self) -> f64 {
+        let qty: f64 = self.lots.iter().map(|l| l.remaining).sum();
+        if qty <= QTY_EPS {
+            return 0.0;
+        }
+        self.lots
+            .iter()
+            .map(|l| l.entry_price * l.remaining)
+            .sum::<f64>()
+            / qty
+    }
+
+    /// Apply one fill; returns the lots (or parts of lots) it closed.
+    pub fn apply(&mut self, f: &SignedFill) -> Vec<Trade> {
+        let size = f.qty.abs();
+        if size <= QTY_EPS {
+            return Vec::new();
+        }
+        let buy = f.qty > 0.0;
+        let fee_per_unit = f.fee / size;
+        let mut left = size;
+        let mut closed = Vec::new();
+
+        // Opposite side: close oldest lots first.
+        while left > QTY_EPS {
+            let Some(lot) = self.lots.front_mut() else {
+                break;
+            };
+            if lot.long == buy {
+                break; // same direction as the book: nothing to close
+            }
+            let take = left.min(lot.remaining);
+            let fees = lot.entry_fee * (take / lot.opened) + fee_per_unit * take;
+            let gross = if lot.long {
+                (f.price - lot.entry_price) * take
+            } else {
+                (lot.entry_price - f.price) * take
+            };
+            let pnl = gross - fees;
+            closed.push(Trade {
+                symbol: self.symbol.clone(),
+                side: side_name(lot.long).to_string(),
+                entry_ts: lot.entry_ts,
+                entry_price: lot.entry_price,
+                exit_ts: Some(f.ts),
+                exit_price: Some(f.price),
+                qty: take,
+                pnl,
+                pnl_pct: pct(pnl, lot.entry_price * take),
+                fees,
+                entry_reason: lot.entry_reason.clone(),
+                exit_reason: f.reason.clone(),
+            });
+            lot.remaining -= take;
+            left -= take;
+            if lot.remaining <= QTY_EPS {
+                self.lots.pop_front();
+            }
+        }
+
+        // Whatever is left opens a lot in the fill's direction.
+        if left > QTY_EPS {
+            self.lots.push_back(SignedLot {
+                long: buy,
+                entry_ts: f.ts,
+                entry_price: f.price,
+                opened: left,
+                remaining: left,
+                entry_fee: fee_per_unit * left,
+                entry_reason: f.reason.clone(),
+            });
+        }
+        closed
+    }
+
+    /// The lots still open, as trades with `exit_* = None` and an unrealised `pnl`
+    /// marked at `last_close`, net of their share of the entry fee.
+    pub fn finish(self, last_ts: i64, last_close: f64) -> Vec<Trade> {
+        self.lots
+            .into_iter()
+            .map(|lot| {
+                let fees = lot.entry_fee * (lot.remaining / lot.opened);
+                let gross = if lot.long {
+                    (last_close - lot.entry_price) * lot.remaining
+                } else {
+                    (lot.entry_price - last_close) * lot.remaining
+                };
+                let pnl = gross - fees;
+                Trade {
+                    symbol: self.symbol.clone(),
+                    side: side_name(lot.long).to_string(),
+                    entry_ts: lot.entry_ts,
+                    entry_price: lot.entry_price,
+                    exit_ts: None,
+                    exit_price: None,
+                    qty: lot.remaining,
+                    pnl,
+                    pnl_pct: pct(pnl, lot.entry_price * lot.remaining),
+                    fees,
+                    entry_reason: lot.entry_reason,
+                    exit_reason: format!(
+                        "open at {}: marked at the last close",
+                        day_string(last_ts)
+                    ),
+                }
+            })
+            .collect()
+    }
+}
+
+fn side_name(long: bool) -> &'static str {
+    if long {
+        "long"
+    } else {
+        "short"
+    }
+}
+
+/// `pair_trades` for a book that can be short: pair signed `fills` (chronological)
+/// into per-lot round trips, then list the open lots marked at `last_close`. The sum
+/// of `pnl` over the rows is the symbol's profit at the last close, net of fees.
+pub fn pair_trades_signed(
+    symbol: &str,
+    fills: &[SignedFill],
+    last_ts: i64,
+    last_close: f64,
+) -> Vec<Trade> {
+    let mut book = LotBook::new(symbol);
+    let mut trades: Vec<Trade> = fills.iter().flat_map(|f| book.apply(f)).collect();
+    trades.extend(book.finish(last_ts, last_close));
     trades
 }
 
@@ -287,6 +484,94 @@ mod tests {
         let total: f64 = trades.iter().map(|t| t.pnl).sum();
         // cash: -150 -0.3 +60 -0.1 = -90.4; position 2 × 55 = 110; profit = 19.6
         assert!((total - 19.6).abs() < 1e-9);
+    }
+
+    fn sf(ts: i64, qty: f64, price: f64, fee: f64, reason: &str) -> SignedFill {
+        SignedFill {
+            ts,
+            qty,
+            price,
+            fee,
+            reason: reason.to_string(),
+        }
+    }
+
+    #[test]
+    fn signed_pairs_a_short_round_trip() {
+        // Short 10 at 100 (fee 1), cover 10 at 90 (fee 0.9): (100 − 90)·10 − 1.9.
+        let fills = vec![
+            sf(1, -10.0, 100.0, 1.0, "short it"),
+            sf(2, 10.0, 90.0, 0.9, "cover"),
+        ];
+        let trades = pair_trades_signed("X", &fills, 2, 90.0);
+        assert_eq!(trades.len(), 1);
+        let t = &trades[0];
+        assert_eq!(t.side, "short");
+        assert_eq!(t.qty, 10.0, "qty is positive on a short lot");
+        assert!((t.pnl - (100.0 - 1.9)).abs() < 1e-9, "pnl={}", t.pnl);
+        assert!((t.pnl_pct - 98.1 / 1000.0).abs() < 1e-12);
+        assert!((t.fees - 1.9).abs() < 1e-12);
+        assert_eq!(
+            (t.entry_reason.as_str(), t.exit_reason.as_str()),
+            ("short it", "cover")
+        );
+    }
+
+    #[test]
+    fn signed_flip_closes_then_opens_the_other_way() {
+        // Long 2, then sell 5: closes the 2 long and opens a 3 short with 3/5 of the fee.
+        let fills = [
+            sf(1, 2.0, 100.0, 0.2, "buy"),
+            sf(2, -5.0, 110.0, 5.0, "flip"),
+        ];
+        let mut book = LotBook::new("X");
+        assert!(book.apply(&fills[0]).is_empty());
+        assert_eq!(book.open_qty(), 2.0);
+        let closed = book.apply(&fills[1]);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].side, "long");
+        // (110 − 100)·2 − (0.2 entry + 2 units × 1.0 exit fee)
+        assert!((closed[0].pnl - (20.0 - 2.2)).abs() < 1e-9);
+        assert!((book.open_qty() + 3.0).abs() < 1e-12, "now short 3");
+        assert_eq!(book.avg_cost(), 110.0);
+        let open = book.finish(3, 100.0);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].side, "short");
+        assert_eq!(open[0].exit_ts, None);
+        // (110 − 100)·3 − 3.0 of the flip's fee
+        assert!((open[0].pnl - (30.0 - 3.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn signed_pnl_sums_to_cash_profit_and_matches_long_only_pairing() {
+        // Same long-only fills through both pairers give the same rows.
+        let long_fills = vec![
+            fill(1, Side::Buy, 3.0, 50.0, 0.3),
+            fill(2, Side::Sell, 1.0, 60.0, 0.1),
+        ];
+        let signed = vec![sf(1, 3.0, 50.0, 0.3, ""), sf(2, -1.0, 60.0, 0.1, "")];
+        let a = pair_trades("X", &long_fills, &HashMap::new(), 5, 55.0);
+        let b = pair_trades_signed("X", &signed, 5, 55.0);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x.pnl - y.pnl).abs() < 1e-12);
+            assert_eq!(
+                (x.qty, x.entry_price, x.exit_price),
+                (y.qty, y.entry_price, y.exit_price)
+            );
+        }
+        // Mixed: short 4 @ 20, cover 1 @ 18, buy 5 @ 19 (cover 3, long 2), last 21.
+        let fills = vec![
+            sf(1, -4.0, 20.0, 0.4, ""),
+            sf(2, 1.0, 18.0, 0.1, ""),
+            sf(3, 5.0, 19.0, 0.5, ""),
+        ];
+        let total: f64 = pair_trades_signed("X", &fills, 4, 21.0)
+            .iter()
+            .map(|t| t.pnl)
+            .sum();
+        // cash: +80 −0.4 −18 −0.1 −95 −0.5 = −34.0; position +2 × 21 = 42 → profit 8.0
+        assert!((total - 8.0).abs() < 1e-9, "total={total}");
     }
 
     #[test]

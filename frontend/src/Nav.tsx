@@ -11,6 +11,7 @@ import { usePathname } from 'next/navigation'
 const TABS = [
   { href: '/', label: 'Morning report', hint: '每天的候选和命中率' },
   { href: '/backtest/', label: 'Backtest', hint: '一只标的的历史回放' },
+  { href: '/portfolio/', label: 'Portfolio', hint: '多标的组合，逐日回放' },
 ]
 
 export function Nav() {

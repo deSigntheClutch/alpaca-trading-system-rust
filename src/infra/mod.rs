@@ -12,6 +12,7 @@
 //!     `store.rs`  — `Store`: `ScyllaStore`, `MemStore`
 //!     `llm.rs`    — `LlmClient`: `Claude`, `Bedrock`
 //!     `news.rs`   — `NewsSource`: `AlpacaNews`
+//!   - `portfolio_store.rs` — `PortfolioStore`, one `PortfolioResult` JSON per run (#117).
 //!   - `report_store.rs` — `ReportStore`, one `MorningReport` JSON per day plus `latest.json`.
 //!   - `bar_store.rs` — `BarFileStore`, the JSONL files under `data/bars/` that the
 //!     backfill writes and `LocalBars` (#47) will read. Not a port impl; the storage
@@ -27,6 +28,7 @@ pub mod clients;
 pub mod llm;
 pub mod market;
 pub mod news;
+pub mod portfolio_store;
 pub mod report_store;
 pub mod store;
 
@@ -37,5 +39,6 @@ pub use clients::{AlpacaClient, AnthropicClient, BedrockClient, FinnhubClient};
 pub use llm::{Bedrock, Claude, NoLlm, BEDROCK_SONNET, SONNET};
 pub use market::{AlpacaBars, CryptoWs, FileBars, LocalBars};
 pub use news::AlpacaNews;
+pub use portfolio_store::PortfolioStore;
 pub use report_store::ReportStore;
 pub use store::{MemStore, ScyllaStore};

@@ -88,6 +88,26 @@ impl BarFileStore {
         )
     }
 
+    /// Every symbol with a bar file for `timeframe`, sorted. File stems map back to
+    /// symbols the way `path` maps them out (`BTC-USD.jsonl` → `BTC/USD`). A missing
+    /// directory is an empty store, not an error.
+    pub fn list_symbols(&self, timeframe: Timeframe) -> std::io::Result<Vec<Symbol>> {
+        let entries = match fs::read_dir(self.root.join(timeframe.as_str())) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            if let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) {
+                out.push(Symbol::from(stem.replace('-', "/")));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
     /// Timestamp of the newest stored bar, `None` when there is no file or it is
     /// empty. Reads the whole file: it is small, and the last line is all we need.
     pub fn last_ts(&self, symbol: &Symbol, timeframe: Timeframe) -> std::io::Result<Option<i64>> {
@@ -312,6 +332,31 @@ mod tests {
             "reset drops the sidecar too"
         );
         s.reset(&sym, Timeframe::Day1).unwrap(); // idempotent
+        let _ = fs::remove_dir_all(&s.root);
+    }
+
+    #[test]
+    fn list_symbols_reads_bar_files_only() {
+        let s = scratch();
+        assert!(
+            s.list_symbols(Timeframe::Day1).unwrap().is_empty(),
+            "no dir yet"
+        );
+        for sym in ["NVDA", "BTC/USD", "AAPL"] {
+            s.append(&Symbol::from(sym), Timeframe::Day1, &[bar(1)])
+                .unwrap();
+        }
+        s.append(&Symbol::from("MU"), Timeframe::Hour1, &[bar(1)])
+            .unwrap();
+        // The `.meta.json` sidecars sit beside the bars and must not be listed.
+        assert_eq!(
+            s.list_symbols(Timeframe::Day1).unwrap(),
+            vec![
+                Symbol::from("AAPL"),
+                Symbol::from("BTC/USD"),
+                Symbol::from("NVDA")
+            ]
+        );
         let _ = fs::remove_dir_all(&s.root);
     }
 
