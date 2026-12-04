@@ -50,7 +50,7 @@ pub fn spec() -> StrategySpec {
     StrategySpec {
         id: ID.into(),
         name: "Momentum rotation (weekly, hold band)".into(),
-        description: "Every few sessions, rank liquid names by skip-adjusted momentum, buy the top N, and keep a holding while it stays inside a wider hold band with positive momentum, going to cash when SPY is below its long average.".into(),
+        description: "从选股池里挑最强的几只拿着：每隔几天把池子里的票按一段时间的涨幅排名，买排在最前面的 top_n 只；手里的票只要还排在前 hold_rank 名、涨幅为正，就一直拿着不动，掉出去才卖，换成当时排名最高的。可选的大盘过滤（regime_sma，默认 0 即关闭）会在 SPY 跌破长期均线时清仓。".into(),
         steps: vec![
             "每隔 rebalance_days 个交易日的收盘做一次决定（offset 是从第几天开始数）；其他日子什么都不做。决定的单子第二天开盘成交。".into(),
             "先看大盘：regime_sma > 0 时，SPY 收盘价低于它自己最近 regime_sma 天的均线就算熊市，全部卖出拿现金，不开新仓。".into(),
