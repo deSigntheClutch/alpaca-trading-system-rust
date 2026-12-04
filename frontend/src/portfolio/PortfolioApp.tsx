@@ -206,6 +206,15 @@ export function PortfolioApp() {
             )}
           </div>
 
+          {days.every((d) => d.fills.length === 0) && (
+            <div className="pf-pool-note warn">
+              这次回测一笔成交都没有，所以净值是一条平线。最常见的原因是每个目标仓位都小于最小下单比例（这次是{' '}
+              {(cfg.min_trade_pct * 100).toFixed(2)}%）：池子里有 {cfg.symbols.length - cfg.skipped_symbols.length}{' '}
+              只票时，等权每只只有 {(100 / Math.max(1, cfg.symbols.length - cfg.skipped_symbols.length)).toFixed(2)}%。
+              换一个只挑几只的策略，或者把 Min trade % 调低。
+            </div>
+          )}
+
           <HowItDecides spec={strategies.find((s) => s.id === cfg.strategy)} cfg={cfg} />
 
           <Section n={2} title="Result" sub="整体结果 · 扣完手续费和滑点" />

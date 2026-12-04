@@ -22,13 +22,16 @@ pub use momentum_rotation::MomentumRotation;
 pub use sma_rsi_book::SmaRsiBook;
 pub use xs_momentum::XsMomentum;
 
-/// Every strategy the API offers, with its knobs.
+/// Every strategy the API offers, with its knobs. The order is the dropdown's order
+/// and the first entry is what the page selects by default, so the strategies that
+/// pick a few names out of the pool come first and the control that buys every name
+/// in it comes last.
 pub fn registry() -> Vec<StrategySpec> {
     vec![
-        equal_weight::spec(),
+        momentum_rotation::spec(),
         xs_momentum::spec(),
         sma_rsi_book::spec(),
-        momentum_rotation::spec(),
+        equal_weight::spec(),
     ]
 }
 

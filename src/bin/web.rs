@@ -886,7 +886,8 @@ mod tests {
 
     #[test]
     fn a_strategy_that_needs_spy_is_refused_without_it() {
-        let (s, _) = strategies::build("momentum_rotation", &HashMap::new()).unwrap();
+        let on = HashMap::from([("regime_sma".to_string(), 200.0)]);
+        let (s, _) = strategies::build("momentum_rotation", &on).unwrap();
         let syms = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let msg = missing_required(s.as_ref(), &syms(&["AAPL", "MSFT"])).unwrap();
         assert!(
@@ -894,9 +895,8 @@ mod tests {
             "{msg}"
         );
         assert_eq!(missing_required(s.as_ref(), &syms(&["AAPL", "SPY"])), None);
-        // Regime filter off: SPY is not required.
-        let off = HashMap::from([("regime_sma".to_string(), 0.0)]);
-        let (s, _) = strategies::build("momentum_rotation", &off).unwrap();
+        // Regime filter off, which is the default: SPY is not required.
+        let (s, _) = strategies::build("momentum_rotation", &HashMap::new()).unwrap();
         assert_eq!(missing_required(s.as_ref(), &syms(&["AAPL"])), None);
         // The normalised list from validate_portfolio is what gets checked.
         let symbols = validate_portfolio(&request(json!({}))).unwrap();

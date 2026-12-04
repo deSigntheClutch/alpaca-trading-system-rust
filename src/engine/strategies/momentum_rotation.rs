@@ -60,15 +60,18 @@ pub fn spec() -> StrategySpec {
             "空出来的位置：按排名从高到低买入还没持有、动量为正的票，直到持仓数达到 top_n。每个新仓位 = 净值的 1/top_n；现金不够就把可用现金平分。".into(),
             "最多持有 top_n ≤ 5 只，一次调仓最多 5 卖 5 买，所以每周不超过 10 笔成交。".into(),
         ],
-        reason_help: "buy: mom(126,21) +85.2%, rank 1/183 的意思是：按 126 天回看、跳过最近 21 天算出的动量是 +85.2%，在 183 只合格的票里排第 1。hold 表示继续持有；exit 后面写的是卖出原因（排名掉出 hold_rank、动量不为正、不再合格、或大盘转熊）。".into(),
+        reason_help: "buy: mom(252,21) +85.2%, rank 1/183 的意思是：按 252 天回看、跳过最近 21 天算出的动量是 +85.2%，在 183 只合格的票里排第 1。hold 表示继续持有；exit 后面写的是卖出原因（排名掉出 hold_rank、动量不为正、不再合格、或大盘转熊）。".into(),
+        // Defaults are the parameters frozen on 2018-2025 data in
+        // docs/research/momentum-rotation-2026.md, so choosing this strategy on the page
+        // and pressing Run reproduces the documented run instead of some other variant.
         params: vec![
-            param("lookback", "Lookback (sessions)", 126.0, (20.0, 504.0), true, "126 ≈ six months."),
+            param("lookback", "Lookback (sessions)", 252.0, (20.0, 504.0), true, "252 ≈ twelve months, 126 ≈ six."),
             param("skip", "Skip most recent (sessions)", 21.0, (0.0, 63.0), true, "Leave out the last month: short-term moves tend to reverse."),
-            param("top_n", "Hold at most N", 5.0, (1.0, 5.0), true, "New positions are 1/N of equity each."),
-            param("hold_rank", "Keep while rank ≤", 10.0, (1.0, 100.0), true, "The hold band: a holding is sold only when it falls below this rank. Must be ≥ top_n."),
+            param("top_n", "Hold at most N", 3.0, (1.0, 5.0), true, "New positions are 1/N of equity each."),
+            param("hold_rank", "Keep while rank ≤", 9.0, (1.0, 100.0), true, "The hold band: a holding is sold only when it falls below this rank. Must be ≥ top_n."),
             param("rebalance_days", "Decide every (sessions)", 5.0, (1.0, 63.0), true, "5 ≈ weekly."),
             param("offset", "Offset (sessions)", 0.0, (0.0, 62.0), true, "Which session of each cycle decides; must be below rebalance_days."),
-            param("regime_sma", "SPY regime average (sessions)", 200.0, (0.0, 300.0), true, "Risk-off below SPY's N-day average. 0 = off (and SPY is not required)."),
+            param("regime_sma", "SPY regime average (sessions)", 0.0, (0.0, 300.0), true, "Risk-off below SPY's N-day average, e.g. 200. 0 = off (and SPY is not required)."),
             param("min_dollar_volume_m", "Min daily dollar volume ($M)", 20.0, (0.0, 10_000.0), false, "Mean close × volume over the last 20 sessions. 0 = off."),
         ],
     }
@@ -697,8 +700,16 @@ mod tests {
         assert!(build(ID, &p(&[("top_n", 6.0)])).is_err(), "top_n ≤ 5");
         let (s, filled) = build(ID, &HashMap::new()).unwrap();
         assert_eq!(s.id(), ID);
-        assert_eq!(filled["hold_rank"], 10.0);
-        assert_eq!(s.lookback(), 200, "max(126 + 21 + 1, 200, 20)");
+        // The defaults are the frozen parameters: 12-1 momentum, top 3, hold to rank 9,
+        // no regime filter (so no SPY requirement).
+        assert_eq!(
+            (filled["lookback"], filled["skip"], filled["top_n"]),
+            (252.0, 21.0, 3.0)
+        );
+        assert_eq!((filled["hold_rank"], filled["regime_sma"]), (9.0, 0.0));
+        assert_eq!(s.lookback(), 274, "max(252 + 21 + 1, 0, 20)");
+        assert!(s.required_symbols().is_empty());
+        let (s, _) = build(ID, &p(&[("regime_sma", 200.0)])).unwrap();
         assert_eq!(s.required_symbols(), [Symbol::from("SPY")]);
     }
 
