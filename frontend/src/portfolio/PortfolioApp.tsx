@@ -49,6 +49,7 @@ const DEMO_REQUEST: Omit<PortfolioRunRequest, 'strategy'> = {
   min_trade_pct: 0.005,
   benchmark: 'SPY',
   monthly_target: 0.1,
+  max_trades_per_week: 10,
 }
 
 function Section({ n, title, sub }: { n: number; title: string; sub: string }) {
@@ -196,6 +197,7 @@ export function PortfolioApp() {
             <span className="dim">
               {cfg.fee_bps} bps fee · {cfg.slippage_bps} bps slippage · max gross {cfg.max_gross} ·{' '}
               {cfg.allow_short ? 'shorts on' : 'long only'}
+              {cfg.max_trades_per_week != null && ` · ≤ ${cfg.max_trades_per_week} trades/week`}
             </span>
             {cfg.skipped_symbols.length > 0 && (
               <span className="badge" title="Requested, but no bars in the window">
@@ -204,10 +206,24 @@ export function PortfolioApp() {
             )}
           </div>
 
+          {days.every((d) => d.fills.length === 0) && (
+            <div className="pf-pool-note warn">
+              这次回测一笔成交都没有，所以净值是一条平线。最常见的原因是每个目标仓位都小于最小下单比例（这次是{' '}
+              {(cfg.min_trade_pct * 100).toFixed(2)}%）：池子里有 {cfg.symbols.length - cfg.skipped_symbols.length}{' '}
+              只票时，等权每只只有 {(100 / Math.max(1, cfg.symbols.length - cfg.skipped_symbols.length)).toFixed(2)}%。
+              换一个只挑几只的策略，或者把 Min trade % 调低。
+            </div>
+          )}
+
           <HowItDecides spec={strategies.find((s) => s.id === cfg.strategy)} cfg={cfg} />
 
           <Section n={2} title="Result" sub="整体结果 · 扣完手续费和滑点" />
-          <MetricCards metrics={result.metrics} target={cfg.monthly_target} benchmark={cfg.benchmark} />
+          <MetricCards
+            metrics={result.metrics}
+            target={cfg.monthly_target}
+            benchmark={cfg.benchmark}
+            maxTradesPerWeek={cfg.max_trades_per_week}
+          />
           <p className="hint pf-caveats">
             Caveats: fills at the next open ± slippage · universe = names listed today (survivorship
             bias) · shorts earn no rebate and pay no borrow · orders decided on the last day are not filled.

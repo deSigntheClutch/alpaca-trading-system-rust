@@ -1,0 +1,95 @@
+{
+ "strategy": "momentum_rotation",
+ "params": {
+  "lookback": 252,
+  "skip": 21,
+  "top_n": 3,
+  "hold_rank": 9,
+  "regime_sma": 0,
+  "offset": 0,
+  "rebalance_days": 5,
+  "min_dollar_volume_m": 20
+ },
+ "combination": {
+  "lookback": 252,
+  "skip": 21,
+  "top_n": 3,
+  "hold_mult": 3,
+  "regime_sma": 0
+ },
+ "book": {
+  "starting_cash": 100000,
+  "fee_bps": 5,
+  "slippage_bps": 5,
+  "max_gross": 1.0,
+  "allow_short": false,
+  "min_trade_pct": 0.005,
+  "benchmark": "SPY",
+  "monthly_target": 0.1,
+  "max_trades_per_week": 10
+ },
+ "window": [
+  "2026-01-01",
+  "2026-12-31"
+ ],
+ "selected_on_years": [
+  2018,
+  2019,
+  2020,
+  2021,
+  2022,
+  2023,
+  2024,
+  2025
+ ],
+ "dev_compound_annual_rate": 0.721792962543409,
+ "dev_smoothed_rate": 0.5765936533772997,
+ "dev_raw_rank": 3,
+ "walk_forward": [
+  {
+   "year": 2021,
+   "chosen": "L252 S21 N3 H6 R0",
+   "chosen_ret": 0.1146092,
+   "chosen_ret_offset0": 0.400368,
+   "family_median": 0.1340563,
+   "equal_weight": 0.3623834253945182,
+   "spy": 0.2860110203963875
+  },
+  {
+   "year": 2022,
+   "chosen": "L126 S0 N5 H5 R0",
+   "chosen_ret": -0.061278,
+   "chosen_ret_offset0": -0.130428,
+   "family_median": -0.1800507,
+   "equal_weight": -0.267022063915604,
+   "spy": -0.18175292191040227
+  },
+  {
+   "year": 2023,
+   "chosen": "L126 S0 N5 H5 R0",
+   "chosen_ret": 0.554221,
+   "chosen_ret_offset0": 0.772856,
+   "family_median": 0.3119912,
+   "equal_weight": 0.3968374479853023,
+   "spy": 0.2617683344756685
+  },
+  {
+   "year": 2024,
+   "chosen": "L126 S0 N5 H5 R0",
+   "chosen_ret": 2.0920538,
+   "chosen_ret_offset0": 2.522409,
+   "family_median": 1.4032798,
+   "equal_weight": 0.555781041247662,
+   "spy": 0.24885383395258875
+  },
+  {
+   "year": 2025,
+   "chosen": "L126 S0 N5 H5 R0",
+   "chosen_ret": 0.35970179999999996,
+   "chosen_ret_offset0": 0.31564,
+   "family_median": 0.011447800000000001,
+   "equal_weight": 0.2822695907563162,
+   "spy": 0.17718699979121721
+  }
+ ]
+}

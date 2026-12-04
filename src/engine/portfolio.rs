@@ -36,8 +36,20 @@
 //!   last day says so in a note. They are not filled at the close.
 //! - The strategy cannot see that a symbol's data is about to end; on its last day it
 //!   may still target it. Such an order is dropped with a note the next day.
+//!
+//! **Weekly trade cap** (`max_trades_per_week`, #119). One fill is one operation, and
+//! it counts toward the ISO week (UTC date) of the day it executes, forced data-end
+//! closes included. At a decision the budget is the cap minus the fills already in
+//! the next session's ISO week minus the orders still waiting from earlier days.
+//! Orders are ranked full exits first (so a cap never traps a position the strategy
+//! wants out of), then in the order the strategy listed its targets; the first
+//! `budget` are queued and the rest dropped with one note. At the fill the same
+//! priority applies, and an order that would take the week over the cap is dropped.
+//! A forced close always executes, even over the cap, and says so.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+
+use chrono::Datelike;
 
 use crate::domain::dto::Trade;
 use crate::domain::portfolio::{
@@ -50,6 +62,11 @@ use crate::traits::{PortfolioStrategy, StrategyContext};
 
 /// Share counts below this are dust from f64 arithmetic and count as flat.
 const QTY_EPS: f64 = 1e-9;
+/// A resize (not a close) smaller than this fraction of equity is f64 noise, e.g.
+/// re-targeting a holding at its own qty·close/equity, which is off by about
+/// qty·1e-16 shares: more than `QTY_EPS` on a book of 1e8+ shares. Applies even when
+/// `min_trade_pct` is 0, so noise never becomes a fill or uses a weekly-cap slot.
+const WEIGHT_EPS: f64 = 1e-9;
 
 /// Knobs of one run. Money is `f64`, as in the single-symbol sim: a what-if over
 /// history, where rounding is immaterial; the live order path stays `Decimal`.
@@ -69,6 +86,8 @@ pub struct PortfolioConfig {
     pub min_trade_pct: f64,
     /// Only for `PortfolioMetrics::months_hitting_target`; nothing else reads it.
     pub monthly_target: f64,
+    /// At most this many fills per ISO week; `None` = no cap. See the module doc.
+    pub max_trades_per_week: Option<u32>,
 }
 
 /// What `run_portfolio` produces; the caller wraps it into a `PortfolioResult`.
@@ -90,6 +109,31 @@ struct Pending {
     qty: f64,
     reason: String,
     decided_ts: i64,
+    /// Closes a held position (target weight 0): filled before everything else.
+    exit: bool,
+    /// Queue position across the whole run, so fills keep the decision's priority.
+    seq: u64,
+}
+
+/// An order sized at a decision, before the weekly cap decides whether it is queued.
+struct Candidate {
+    book: usize,
+    qty: f64,
+    exit: bool,
+    reason: String,
+    /// "SYM: 12.0% → 20.0% — reason", written only if the order is queued.
+    note: String,
+}
+
+/// `(ISO week-year, ISO week)` of a session's UTC date. The week-year, not the
+/// calendar year: 2024-12-30 is in week 1 of 2025.
+fn iso_week(ts: i64) -> (i32, u32) {
+    chrono::DateTime::from_timestamp_millis(ts)
+        .map(|d| {
+            let w = d.date_naive().iso_week();
+            (w.year(), w.week())
+        })
+        .unwrap_or((0, 0))
 }
 
 /// Everything the run tracks per symbol. `ptr` is the number of bars with
@@ -102,8 +146,6 @@ struct Book<'a> {
     qty: f64,
     pending: Option<Pending>,
     lots: LotBook,
-    /// The weight last decided for this symbol, for the "12.0% → 20.0%" notes.
-    last_target: f64,
 }
 
 impl Book<'_> {
@@ -168,7 +210,6 @@ pub fn run_portfolio(
                 qty: 0.0,
                 pending: None,
                 lots: LotBook::new(sym.as_str()),
-                last_target: 0.0,
             });
         } else {
             skipped_symbols.push(sym.to_string());
@@ -186,6 +227,9 @@ pub fn run_portfolio(
     let mut trades: Vec<Trade> = Vec::new();
     let mut total_fees = 0.0;
     let mut traded_notional = 0.0;
+    // Fills per ISO week, for the weekly cap; `next_seq` orders the pending queue.
+    let mut week_fills: HashMap<(i32, u32), u32> = HashMap::new();
+    let mut next_seq: u64 = 0;
 
     let bench = benchmark.unwrap_or(&[]);
     let mut bench_ptr = 0usize;
@@ -202,10 +246,30 @@ pub fn run_portfolio(
             }
         }
 
-        // 1. Yesterday's (or an earlier day's) orders fill at today's open.
-        for b in books.iter_mut() {
+        let week = iso_week(t);
+
+        // 1. Yesterday's (or an earlier day's) orders fill at today's open: full exits
+        //    first, then in the order they were queued.
+        let mut due: Vec<(bool, u64, usize)> = books
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.pending.as_ref().map(|p| (!p.exit, p.seq, i)))
+            .collect();
+        due.sort_unstable();
+        for (_, _, i) in due {
+            let b = &mut books[i];
             let Some(p) = b.pending.take() else { continue };
             if b.has_bar(t) {
+                if let Some(cap) = cfg.max_trades_per_week {
+                    if week_fills.get(&week).copied().unwrap_or(0) >= cap {
+                        notes.push(format!(
+                            "weekly trade cap {cap} reached: {} order dropped",
+                            b.symbol
+                        ));
+                        continue;
+                    }
+                }
+                *week_fills.entry(week).or_default() += 1;
                 let open = b.series[b.ptr - 1].open;
                 let fill = execute(b, &mut cash, cfg, p.qty, open, t, p.decided_ts, p.reason);
                 total_fees += fill.0.fee;
@@ -241,8 +305,15 @@ pub fn run_portfolio(
                     fills.push(fill.0);
                     trades.extend(fill.1);
                     b.pending = None;
-                    b.last_target = 0.0;
                     notes.push(format!("{}: data ends, closed at last close", b.symbol));
+                    let n = week_fills.entry(week).or_default();
+                    *n += 1;
+                    if let Some(cap) = cfg.max_trades_per_week.filter(|c| *n > *c) {
+                        notes.push(format!(
+                            "weekly trade cap {cap} exceeded by a forced close ({})",
+                            b.symbol
+                        ));
+                    }
                 }
             }
         }
@@ -266,6 +337,7 @@ pub fn run_portfolio(
             positions: &positions,
             equity,
             day_index,
+            max_gross: cfg.max_gross,
         };
 
         // 5. Targets → orders for the next open.
@@ -275,42 +347,85 @@ pub fn run_portfolio(
                 notes.push("equity is not positive: no new orders".to_string());
             } else {
                 let mut no_bar: Vec<String> = Vec::new();
-                for (i, (w, reason)) in want {
-                    let b = &mut books[i];
+                // Held names the book keeps that need no order: "SYM — reason".
+                let mut held: Vec<String> = Vec::new();
+                let mut orders: Vec<Candidate> = Vec::new();
+                for (i, w, reason) in want {
+                    let b = &books[i];
                     if !b.has_bar(t) {
-                        if w != 0.0 || b.held() {
+                        if w != 0.0 && b.held() {
+                            // Kept, just not tradable today: no line of its own.
+                            held.push(format!("{} — {}", b.symbol, reason));
+                        } else if w != 0.0 || b.held() {
                             no_bar.push(b.symbol.to_string());
                         }
                         continue;
                     }
-                    if (w - b.last_target).abs() > 1e-9 {
-                        notes.push(format!(
+                    let close = b.last_close;
+                    let delta = if close > 0.0 {
+                        w * equity / close - b.qty
+                    } else {
+                        0.0
+                    };
+                    let closing = w == 0.0;
+                    let floor = cfg.min_trade_pct.max(WEIGHT_EPS);
+                    let too_small = delta.abs() <= QTY_EPS
+                        || (!closing && (delta * close).abs() < floor * equity);
+                    if too_small {
+                        if w != 0.0 && b.held() {
+                            held.push(format!("{} — {}", b.symbol, reason));
+                        }
+                        continue;
+                    }
+                    orders.push(Candidate {
+                        book: i,
+                        qty: delta,
+                        exit: closing && b.held(),
+                        note: format!(
                             "{}: {:.1}% → {:.1}% — {}",
                             b.symbol,
-                            b.last_target * 100.0,
+                            b.qty * close / equity * 100.0,
                             w * 100.0,
                             reason
-                        ));
-                    }
-                    b.last_target = w;
-                    let close = b.last_close;
-                    if close <= 0.0 {
-                        continue;
-                    }
-                    let delta = w * equity / close - b.qty;
-                    if delta.abs() <= QTY_EPS {
-                        continue;
-                    }
-                    let closing = w == 0.0;
-                    if !closing && (delta * close).abs() < cfg.min_trade_pct * equity {
-                        continue;
-                    }
-                    b.pending = Some(Pending {
-                        qty: delta,
+                        ),
                         reason,
-                        decided_ts: t,
                     });
                 }
+                // Full exits first, then the strategy's own order (the sort is stable).
+                orders.sort_by_key(|o| !o.exit);
+                let budget = match (cfg.max_trades_per_week, decision_days.get(day_index + 1)) {
+                    (Some(cap), Some(&next)) => {
+                        let used = week_fills.get(&iso_week(next)).copied().unwrap_or(0);
+                        let waiting = books.iter().filter(|b| b.pending.is_some()).count();
+                        (cap.saturating_sub(used) as usize).saturating_sub(waiting)
+                    }
+                    // No cap, or no next session: these orders never fill anyway.
+                    _ => orders.len(),
+                };
+                let dropped: Vec<Candidate> = orders.split_off(budget.min(orders.len()));
+                for o in orders {
+                    notes.push(o.note);
+                    books[o.book].pending = Some(Pending {
+                        qty: o.qty,
+                        reason: o.reason,
+                        decided_ts: t,
+                        exit: o.exit,
+                        seq: next_seq,
+                    });
+                    next_seq += 1;
+                }
+                if let (Some(cap), false) = (cfg.max_trades_per_week, dropped.is_empty()) {
+                    let names: Vec<String> = dropped
+                        .iter()
+                        .map(|o| books[o.book].symbol.to_string())
+                        .collect();
+                    notes.push(format!(
+                        "weekly trade cap {cap}: {} orders dropped ({})",
+                        dropped.len(),
+                        names.join(", ")
+                    ));
+                }
+                notes.extend(held_note(held));
                 notes.extend(no_bar_notes(no_bar));
             }
         }
@@ -360,18 +475,19 @@ pub fn run_portfolio(
     }
 }
 
-/// Turn the strategy's raw book into `book index → (weight, reason)`: last entry per
-/// symbol wins, unknown symbols and non-finite weights are dropped, shorts clamped
-/// when they are off, the whole book scaled down to `max_gross`, and every held
-/// symbol the book left out targeted at 0. Every adjustment leaves a note.
+/// Turn the strategy's raw book into `(book index, weight, reason)` rows, in the
+/// order the strategy listed them (the weekly cap queues orders in that order): last
+/// entry per symbol wins, unknown symbols and non-finite weights are dropped, shorts
+/// clamped when they are off, the whole book scaled down to `max_gross`, and every
+/// held symbol the book left out appended at weight 0. Every adjustment leaves a note.
 fn shape_book(
     book: Vec<crate::traits::Target>,
     books: &[Book],
     index: &HashMap<Symbol, usize>,
     cfg: &PortfolioConfig,
     notes: &mut Vec<String>,
-) -> BTreeMap<usize, (f64, String)> {
-    let mut want: BTreeMap<usize, (f64, String)> = BTreeMap::new();
+) -> Vec<(usize, f64, String)> {
+    let mut want: Vec<(usize, f64, String)> = Vec::new();
     for target in book {
         let Some(&i) = index.get(&target.symbol) else {
             notes.push(format!("{}: not in this run, ignored", target.symbol));
@@ -392,10 +508,12 @@ fn shape_book(
             ));
             w = 0.0;
         }
-        want.insert(i, (w, target.reason));
+        // A repeated symbol: the later entry wins and takes the later place.
+        want.retain(|(j, _, _)| *j != i);
+        want.push((i, w, target.reason));
     }
 
-    let gross: f64 = want.values().map(|(w, _)| w.abs()).sum();
+    let gross: f64 = want.iter().map(|(_, w, _)| w.abs()).sum();
     if gross > cfg.max_gross + 1e-12 && gross > 0.0 {
         let scale = cfg.max_gross / gross;
         notes.push(format!(
@@ -404,17 +522,28 @@ fn shape_book(
             cfg.max_gross * 100.0,
             scale
         ));
-        for (w, _) in want.values_mut() {
+        for (_, w, _) in want.iter_mut() {
             *w *= scale;
         }
     }
 
     for (i, b) in books.iter().enumerate() {
-        if b.held() && !want.contains_key(&i) {
-            want.insert(i, (0.0, "not in the target book".to_string()));
+        if b.held() && !want.iter().any(|(j, _, _)| *j == i) {
+            want.push((i, 0.0, "not in the target book".to_string()));
         }
     }
     want
+}
+
+/// Held names the new book keeps without an order, folded into one line so a quiet
+/// rebalance is one note, not one per position.
+fn held_note(held: Vec<String>) -> Option<String> {
+    const MAX_NAMED: usize = 10;
+    match held.len() {
+        0 => None,
+        n if n <= MAX_NAMED => Some(format!("held: {}", held.join("; "))),
+        n => Some(format!("held: {n} positions unchanged")),
+    }
 }
 
 /// "SYM: no bar today, skipped", one line per symbol; collapsed into one line when
@@ -543,6 +672,7 @@ fn empty_run(skipped_symbols: Vec<String>) -> PortfolioRun {
             best_month: 0.0,
             worst_month: 0.0,
             months_hitting_target: 0,
+            max_trades_in_week: 0,
         },
         window: (0, 0),
         skipped_symbols,
@@ -625,7 +755,17 @@ fn summarize(
         worst_month: rets().reduce(f64::min).unwrap_or(0.0),
         months_hitting_target: rets().filter(|r| *r >= cfg.monthly_target).count() as u32,
         monthly,
+        max_trades_in_week: max_fills_in_a_week(days),
     }
+}
+
+/// Fills in the busiest ISO week of the recorded days; 0 when nothing filled.
+fn max_fills_in_a_week(days: &[PortfolioDay]) -> u32 {
+    let mut per_week: HashMap<(i32, u32), u32> = HashMap::new();
+    for d in days {
+        *per_week.entry(iso_week(d.ts)).or_default() += d.fills.len() as u32;
+    }
+    per_week.into_values().max().unwrap_or(0)
 }
 
 fn month_of(ts: i64) -> String {
@@ -682,6 +822,7 @@ fn monthly_returns(days: &[PortfolioDay], starting_cash: f64) -> Vec<MonthlyRetu
 mod tests {
     use super::*;
     use crate::traits::Target;
+    use chrono::Datelike;
     use std::sync::Mutex;
 
     const DAY: i64 = 86_400_000;
@@ -758,6 +899,7 @@ mod tests {
             allow_short: false,
             min_trade_pct: 0.0,
             monthly_target: 0.10,
+            max_trades_per_week: None,
         }
     }
 
@@ -1137,6 +1279,419 @@ mod tests {
         );
         assert!(close(s.total_return, 0.089));
         assert!(close(s.benchmark_return.unwrap(), -0.031));
+    }
+
+    /// Epoch millis of a UTC date at 05:00 (a daily bar's usual stamp).
+    fn date(y: i32, m: u32, d: u32) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(5, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis()
+    }
+
+    /// Mon–Fri sessions from `first` (inclusive).
+    fn weekdays(first: (i32, u32, u32), n: usize) -> Vec<i64> {
+        chrono::NaiveDate::from_ymd_opt(first.0, first.1, first.2)
+            .unwrap()
+            .iter_days()
+            .filter(|d| d.weekday().num_days_from_monday() < 5)
+            .take(n)
+            .map(|d| d.and_hms_opt(5, 0, 0).unwrap().and_utc().timestamp_millis())
+            .collect()
+    }
+
+    fn flat_on(sym: &str, days: &[i64], p: f64) -> Vec<Bar> {
+        days.iter()
+            .map(|&ts| Bar {
+                symbol: Symbol::from(sym),
+                ts,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                volume: 1.0,
+            })
+            .collect()
+    }
+
+    fn capped(n: u32) -> PortfolioConfig {
+        PortfolioConfig {
+            max_trades_per_week: Some(n),
+            ..cfg()
+        }
+    }
+
+    #[test]
+    fn weekly_cap_keeps_the_exits_and_the_strategys_first_picks() {
+        // Monday 2024-01-01 buys A0..A9; Monday 2024-01-08 wants 30 orders: 5 exits
+        // (listed last) and 25 buys listed in reverse name order.
+        let days = weekdays((2024, 1, 1), 15);
+        let mut all = Vec::new();
+        let a: Vec<String> = (0..10).map(|i| format!("A{i}")).collect();
+        let b: Vec<String> = (0..25).rev().map(|i| format!("B{i:02}")).collect();
+        for s in a.iter().chain(&b) {
+            all.push(flat_on(s, &days, 100.0));
+        }
+        let bars = map(all);
+        let monday2 = days[5];
+        let s = strat(|ctx: &StrategyContext| match ctx.day_index {
+            0 => Some(a.iter().map(|s| target(s, 0.05)).collect()),
+            5 => Some(
+                b.iter()
+                    .map(|s| target(s, 0.02))
+                    .chain(a[5..].iter().map(|s| target(s, 0.05)))
+                    .chain(a[..5].iter().map(|s| target(s, 0.0)))
+                    .collect(),
+            ),
+            _ => None,
+        });
+        let run = run_portfolio(&bars, &s, &capped(10), Window::Days(15), None);
+
+        assert_eq!(run.days[1].fills.len(), 10, "week 1: the ten buys");
+        let tuesday2 = &run.days[6];
+        let got: Vec<(&str, &str)> = tuesday2
+            .fills
+            .iter()
+            .map(|f| (f.symbol.as_str(), f.side.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("A0", "Sell"),
+                ("A1", "Sell"),
+                ("A2", "Sell"),
+                ("A3", "Sell"),
+                ("A4", "Sell"),
+                ("B24", "Buy"),
+                ("B23", "Buy"),
+                ("B22", "Buy"),
+                ("B21", "Buy"),
+                ("B20", "Buy"),
+            ],
+            "exits first, then the strategy's order, not the names'"
+        );
+        assert!(tuesday2.fills.iter().all(|f| f.decided_ts == monday2));
+        let notes = &run.days[5].notes;
+        let dropped = notes
+            .iter()
+            .find(|n| n.starts_with("weekly trade cap 10: 20 orders dropped (B19, B18,"))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(dropped.ends_with("B01, B00)"));
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|n| n.contains("weekly trade cap"))
+                .count(),
+            1,
+            "one note for the lot"
+        );
+        assert!(notes.contains(&"A0: 5.0% → 0.0% — test A0".to_string()));
+        assert!(notes.contains(&"B24: 0.0% → 2.0% — test B24".to_string()));
+        assert!(
+            !notes.iter().any(|n| n.starts_with("B19:")),
+            "dropped: no line"
+        );
+        assert!(notes.contains(
+            &"held: A5 — test A5; A6 — test A6; A7 — test A7; A8 — test A8; A9 — test A9"
+                .to_string()
+        ));
+        assert_eq!(run.metrics.max_trades_in_week, 10);
+        assert_eq!(run.days.iter().map(|d| d.fills.len()).sum::<usize>(), 20);
+    }
+
+    #[test]
+    fn iso_weeks_straddle_the_year_boundary() {
+        assert_eq!(iso_week(date(2024, 12, 27)), (2024, 52));
+        assert_eq!(
+            iso_week(date(2024, 12, 30)),
+            (2025, 1),
+            "week-year, not year"
+        );
+        assert_eq!(iso_week(date(2025, 1, 3)), (2025, 1));
+        assert_eq!(iso_week(date(2025, 1, 6)), (2025, 2));
+
+        // An order every day (the weight moves 1 point a day), cap 2 a week: each
+        // ISO week gets two fills and then nothing. Monday 2024-12-30 to Friday
+        // 2025-01-03 is one ISO week; keyed by calendar year, 2025-01-01 would open a
+        // fresh budget and fill.
+        let days = weekdays((2024, 12, 23), 15);
+        let bars = map(vec![flat_on("A", &days, 100.0)]);
+        let s = strat(|ctx: &StrategyContext| {
+            Some(vec![target("A", 0.3 + 0.01 * ctx.day_index as f64)])
+        });
+        let run = run_portfolio(&bars, &s, &capped(2), Window::Days(15), None);
+        let filled: Vec<i64> = run
+            .days
+            .iter()
+            .filter(|d| !d.fills.is_empty())
+            .map(|d| d.ts)
+            .collect();
+        assert_eq!(
+            filled,
+            [
+                date(2024, 12, 24),
+                date(2024, 12, 25),
+                date(2024, 12, 30),
+                date(2024, 12, 31),
+                date(2025, 1, 6),
+                date(2025, 1, 7),
+            ]
+        );
+        assert_eq!(run.metrics.max_trades_in_week, 2);
+    }
+
+    #[test]
+    fn a_waiting_order_is_dropped_at_the_fill_and_a_forced_close_goes_over() {
+        // Week 1 (2024-01-01..05), week 2 (01-08..12). D trades every day.
+        let days = weekdays((2024, 1, 1), 10);
+        let d = flat_on("D", &days, 10.0);
+        // C ends on Monday of week 2: closed at that close (a forced fill).
+        let c = flat_on("C", &days[..6], 50.0);
+        // B has no bar on Monday of week 2.
+        let b_days: Vec<i64> = days.iter().copied().filter(|&t| t != days[5]).collect();
+        let b = flat_on("B", &b_days, 20.0);
+        let bars = map(vec![b, c, d]);
+        let s = strat(|ctx: &StrategyContext| match ctx.day_index {
+            0 => Some(vec![target("C", 0.3)]),
+            4 => Some(vec![target("C", 0.3), target("B", 0.3)]),
+            _ => None,
+        });
+        // Cap 1: C fills Tuesday of week 1. Friday's B order is queued for Monday
+        // (week 2, empty), waits for B's bar, and by Tuesday C's forced close has
+        // used week 2's one trade.
+        let run = run_portfolio(&bars, &s, &capped(1), Window::Days(10), None);
+        assert_eq!(run.days[1].fills.len(), 1);
+        assert!(run.days[4]
+            .notes
+            .iter()
+            .any(|n| n.starts_with("B: 0.0% → 30.0%")));
+        assert!(run.days[5].fills.iter().any(|f| f.symbol == "C"));
+        assert!(!run.days[5].notes.iter().any(|n| n.contains("exceeded")));
+        assert!(run.days[6].fills.is_empty());
+        assert!(
+            run.days[6]
+                .notes
+                .contains(&"weekly trade cap 1 reached: B order dropped".to_string()),
+            "{:?}",
+            run.days[6].notes
+        );
+
+        // Cap 1 again, but B buys on Monday of week 2 and fills Tuesday; C's data
+        // ends Wednesday, and its forced close takes the week to 2.
+        let c = flat_on("C", &days[..8], 50.0);
+        let bars = map(vec![
+            flat_on("B", &days, 20.0),
+            c,
+            flat_on("D", &days, 10.0),
+        ]);
+        let s = strat(|ctx: &StrategyContext| match ctx.day_index {
+            0 => Some(vec![target("C", 0.3)]),
+            5 => Some(vec![target("C", 0.3), target("B", 0.3)]),
+            _ => None,
+        });
+        let run = run_portfolio(&bars, &s, &capped(1), Window::Days(10), None);
+        assert!(run.days[6].fills.iter().any(|f| f.symbol == "B"));
+        assert!(run.days[7].fills.iter().any(|f| f.symbol == "C"));
+        assert!(run.days[7]
+            .notes
+            .contains(&"weekly trade cap 1 exceeded by a forced close (C)".to_string()));
+        assert_eq!(run.metrics.max_trades_in_week, 2, "forced closes count");
+    }
+
+    #[test]
+    fn no_cap_is_the_uncapped_run() {
+        // The busy two-symbol book of the equity test: no cap and a cap that never
+        // binds give the same fills, the same equity and no cap notes.
+        let a: Vec<(f64, f64)> = (0..12)
+            .map(|i| (100.0 + i as f64, 101.0 + i as f64))
+            .collect();
+        let b: Vec<(f64, f64)> = (0..12)
+            .map(|i| (50.0 - i as f64, 49.5 - i as f64))
+            .collect();
+        let bars = map(vec![series("A", 0, &a), series("B", 0, &b)]);
+        let s = strat(|ctx: &StrategyContext| {
+            let w = if ctx.day_index.is_multiple_of(3) {
+                0.7
+            } else {
+                0.2
+            };
+            Some(vec![target("A", w), target("B", 0.9 - w)])
+        });
+        let none = run_portfolio(&bars, &s, &cfg(), Window::Days(12), None);
+        let big = run_portfolio(&bars, &s, &capped(1000), Window::Days(12), None);
+        for (x, y) in none.days.iter().zip(&big.days) {
+            assert_eq!(x.fills, y.fills);
+            assert_eq!(x.equity, y.equity);
+            assert!(!x.notes.iter().any(|n| n.contains("weekly trade cap")));
+        }
+        assert!(none.metrics.max_trades_in_week >= 2);
+        assert_eq!(
+            none.metrics.max_trades_in_week,
+            big.metrics.max_trades_in_week
+        );
+    }
+
+    #[test]
+    fn notes_show_the_actual_weight_and_fold_what_did_not_change() {
+        let bars = map(vec![flat("A", 0, 8, 100.0), flat("B", 0, 8, 50.0)]);
+        let s = strat(|ctx: &StrategyContext| match ctx.day_index {
+            0 => Some(vec![target("A", 0.5), target("B", 0.25)]),
+            2 => Some(vec![target("A", 0.5), target("B", 0.25)]),
+            4 => Some(vec![target("A", 0.3), target("B", 0.25)]),
+            _ => None,
+        });
+        let run = run_portfolio(&bars, &s, &cfg(), Window::Days(8), None);
+        assert_eq!(
+            run.days[0].notes,
+            ["A: 0.0% → 50.0% — test A", "B: 0.0% → 25.0% — test B"]
+        );
+        assert_eq!(run.days[2].notes, ["held: A — test A; B — test B"]);
+        assert_eq!(
+            run.days[4].notes,
+            ["A: 50.0% → 30.0% — test A", "held: B — test B"]
+        );
+        assert_eq!(
+            held_note(vec!["X — r".into(); 11]).unwrap(),
+            "held: 11 positions unchanged"
+        );
+        assert_eq!(held_note(vec![]), None);
+    }
+
+    #[test]
+    fn the_from_weight_is_the_drifted_weight_not_the_last_target() {
+        // A doubles on day 3; B is flat. Day 4: A = 100k of 150k equity.
+        let a = [
+            (100.0, 100.0),
+            (100.0, 100.0),
+            (100.0, 100.0),
+            (200.0, 200.0),
+            (200.0, 200.0),
+            (200.0, 200.0),
+        ];
+        let bars = map(vec![series("A", 0, &a), flat("B", 0, 6, 50.0)]);
+        let s = strat(|ctx: &StrategyContext| {
+            matches!(ctx.day_index, 0 | 4).then(|| vec![target("A", 0.5), target("B", 0.25)])
+        });
+        let run = run_portfolio(&bars, &s, &cfg(), Window::Days(6), None);
+        assert_eq!(
+            run.days[4].notes,
+            ["A: 66.7% → 50.0% — test A", "B: 16.7% → 25.0% — test B"]
+        );
+    }
+
+    #[test]
+    fn a_held_name_without_a_bar_today_is_folded_into_held() {
+        // A trades on even days only; day 3 is a decision on which A has no bar.
+        let a: Vec<Bar> = flat("A", 0, 10, 100.0)
+            .into_iter()
+            .filter(|b| (b.ts / DAY) % 2 == 0)
+            .collect();
+        let bars = map(vec![a, flat("B", 0, 10, 50.0)]);
+        let s = strat(|ctx: &StrategyContext| {
+            matches!(ctx.day_index, 0 | 3).then(|| vec![target("A", 0.5), target("B", 0.4)])
+        });
+        let run = run_portfolio(&bars, &s, &cfg(), Window::Days(10), None);
+        assert!(
+            run.days[2].fills.iter().any(|f| f.symbol == "A"),
+            "A held by day 3"
+        );
+        assert_eq!(run.days[3].notes, ["held: A — test A; B — test B"]);
+    }
+
+    #[test]
+    fn keeping_the_current_weight_trades_nothing_even_with_no_trade_floor() {
+        // The strategy re-targets each holding at qty·close/equity, as momentum_rotation
+        // does for a kept name. The order is 0 shares in exact arithmetic and about
+        // qty·1e-16 in f64: more than QTY_EPS once a book holds 1e8+ shares.
+        let n = 30;
+        let up = |p0: f64, g: f64| -> Vec<(f64, f64)> {
+            (0..n)
+                .map(|i| {
+                    let c = p0 * g.powi(i as i32);
+                    (c / g, c)
+                })
+                .collect()
+        };
+        let bars = map(vec![
+            series("A", 0, &up(1.0, 1.003)),
+            series("B", 0, &up(7.0, 1.002)),
+        ]);
+        let s = strat(|ctx: &StrategyContext| {
+            if ctx.day_index == 0 {
+                return Some(vec![target("A", 0.45), target("B", 0.45)]);
+            }
+            Some(
+                ctx.positions
+                    .iter()
+                    .map(|(sym, q)| Target {
+                        symbol: sym.clone(),
+                        weight: q * ctx.bars[sym].last().unwrap().close / ctx.equity,
+                        reason: "keep".into(),
+                    })
+                    .collect(),
+            )
+        });
+        let c = PortfolioConfig {
+            starting_cash: 1e9,
+            fee_bps: 1.0,
+            slippage_bps: 5.0,
+            ..cfg() // min_trade_pct 0
+        };
+        let run = run_portfolio(&bars, &s, &c, Window::Days(n), None);
+        assert_eq!(run.days[1].fills.len(), 2);
+        let later: Vec<&FillRecord> = run.days[2..].iter().flat_map(|d| &d.fills).collect();
+        assert!(
+            later.is_empty(),
+            "{} noise fills: {:?}",
+            later.len(),
+            later.first()
+        );
+    }
+
+    #[test]
+    fn weekly_cap_counts_waiting_orders_and_fills_exits_before_them() {
+        // Week 1 = days 0..4 (2024-01-01..05), week 2 starts day 5. B has no bar on
+        // day 5, so Friday's B buy is still waiting when Monday decides.
+        let days = weekdays((2024, 1, 1), 8);
+        let b_days: Vec<i64> = days.iter().copied().filter(|&t| t != days[5]).collect();
+        let bars = map(vec![
+            flat_on("B", &b_days, 20.0),
+            flat_on("C", &days, 30.0),
+            flat_on("D", &days, 40.0),
+            flat_on("X", &days, 10.0),
+        ]);
+        let s = strat(|ctx: &StrategyContext| match ctx.day_index {
+            0 => Some(vec![target("X", 0.2)]),
+            4 => Some(vec![target("X", 0.2), target("B", 0.2)]),
+            5 => Some(vec![
+                target("X", 0.0),
+                target("C", 0.2),
+                target("D", 0.2),
+                target("B", 0.2),
+            ]),
+            _ => None,
+        });
+        let run = run_portfolio(&bars, &s, &capped(2), Window::Days(8), None);
+        // Monday: cap 2, nothing filled yet in week 2, B waiting → room for one order.
+        let monday = &run.days[5].notes;
+        assert!(
+            monday.contains(&"weekly trade cap 2: 2 orders dropped (C, D)".to_string()),
+            "{monday:?}"
+        );
+        assert!(monday.contains(&"X: 20.0% → 0.0% — test X".to_string()));
+        // Tuesday: Monday's exit fills before Friday's waiting buy.
+        let got: Vec<(&str, &str)> = run.days[6]
+            .fills
+            .iter()
+            .map(|f| (f.symbol.as_str(), f.side.as_str()))
+            .collect();
+        assert_eq!(got, [("X", "Sell"), ("B", "Buy")]);
+        assert!(!run.days[6]
+            .notes
+            .iter()
+            .any(|n| n.contains("weekly trade cap")));
     }
 
     #[test]

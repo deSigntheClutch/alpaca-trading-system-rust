@@ -21,3 +21,6 @@ data/reports/*
 
 # Personal study notes (docs/*-notes.md). Project docs (DESIGN, REVIEW, ROADMAP) stay tracked.
 docs/*-notes.md
+
+# Python bytecode from scripts/
+__pycache__/

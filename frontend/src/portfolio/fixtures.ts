@@ -319,6 +319,7 @@ export function fixtureRun(req: PortfolioRunRequest): PortfolioResult {
       starting_cash: req.starting_cash, fee_bps: req.fee_bps, slippage_bps: req.slippage_bps,
       max_gross: req.max_gross, allow_short: req.allow_short, min_trade_pct: req.min_trade_pct,
       benchmark: bench, monthly_target: req.monthly_target,
+      max_trades_per_week: req.max_trades_per_week ?? null,
       window_start: iso(days[0]), window_end: iso(days[days.length - 1]), git_sha: 'fixture',
     },
     days: out,
@@ -350,6 +351,12 @@ function metrics(
   const lost = -closed.filter((t) => t.pnl <= 0).reduce((a, t) => a + t.pnl, 0)
   const monthly = monthlyReturns(days, start)
   const benchLast = days[days.length - 1].benchmark_equity
+  // Fills per Monday-start (ISO) week: epoch day 0 is a Thursday, so +3 lands weeks on Monday.
+  const perWeek = new Map<number, number>()
+  for (const d of days) {
+    const week = Math.floor((Math.floor(Number(d.ts) / 86_400_000) + 3) / 7)
+    perWeek.set(week, (perWeek.get(week) ?? 0) + d.fills.length)
+  }
   return {
     total_return: final / start - 1,
     cagr: (final / start) ** (252 / days.length) - 1,
@@ -366,6 +373,7 @@ function metrics(
     best_month: Math.max(...monthly.map((m) => m.ret)),
     worst_month: Math.min(...monthly.map((m) => m.ret)),
     months_hitting_target: monthly.filter((m) => m.ret >= target).length,
+    max_trades_in_week: Math.max(0, ...perWeek.values()),
   }
 }
 

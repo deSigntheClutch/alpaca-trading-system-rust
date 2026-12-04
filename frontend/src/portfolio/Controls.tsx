@@ -29,7 +29,9 @@ type Props = {
 }
 
 type Form = {
-  symbols: string
+  /** `null` until the box is edited: the pool is then the whole universe (see `listed`). */
+  symbols: string | null
+  /** Empty means "Jan 1 of this year", resolved when Run is pressed (see `yearStartIso`). */
   start: string
   /** Empty means "today", resolved when Run is pressed (see `todayIso`). */
   end: string
@@ -43,11 +45,13 @@ type Form = {
   benchmark: string
   /** Percent, as typed: "10" means 0.10. */
   target: string
+  /** Fills per calendar week; empty means no cap. */
+  maxWeek: string
 }
 
 const DEFAULT_FORM: Form = {
-  symbols: 'NVDA, MSFT, JPM, XOM',
-  start: '2024-01-01',
+  symbols: null,
+  start: '',
   end: '',
   cash: '100000',
   fee: '5',
@@ -57,6 +61,7 @@ const DEFAULT_FORM: Form = {
   short: false,
   benchmark: 'SPY',
   target: '10',
+  maxWeek: '10',
 }
 
 /** Unlisted symbols (no row in `universe.csv`) have an empty sector. */
@@ -78,6 +83,11 @@ function todayIso(): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 
+/** Same reasoning as `todayIso`: resolved on Run, never during render. */
+function yearStartIso(): string {
+  return `${new Date().getFullYear()}-01-01`
+}
+
 export function Controls({ strategies, universe, runs, currentRunId, running, onRun, onLoadRun }: Props) {
   const [form, setForm] = useState<Form>(DEFAULT_FORM)
   const [chosen, setChosen] = useState('')
@@ -87,7 +97,15 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
 
   // Derived, not stored: the first strategy is selected until the user picks one.
   const spec = strategies.find((s) => s.id === chosen) ?? strategies[0] ?? null
-  const symbols = parseSymbols(form.symbols)
+
+  // The box is a POOL the strategy chooses from, not a list of things to buy. Its
+  // default is the owner's universe: the names `universe.csv` lists that have stored
+  // bars. Bar files outside that list (a crypto pair, an ETF someone backfilled) are
+  // left out: they are not part of the pool, and a crypto pair's 7-day calendar would
+  // change what "every 5 sessions" means for the stocks.
+  const listed = useMemo(() => universe.filter((u) => u.name !== '').map((u) => u.symbol), [universe])
+  const poolText = form.symbols ?? listed.join(', ')
+  const symbols = parseSymbols(poolText)
 
   const sectors = useMemo(() => {
     const out = new Map<string, number>()
@@ -101,7 +119,29 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
   const pickedSector = sector || sectors[0]?.[0] || ''
 
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => ({ ...f, [k]: v }))
-  const addSymbols = (more: string[]) => set('symbols', parseSymbols(`${form.symbols}\n${more.join(' ')}`).join(', '))
+  const addSymbols = (more: string[]) => set('symbols', parseSymbols(`${poolText}\n${more.join(' ')}`).join(', '))
+
+  // One line saying what the chosen strategy does with the pool. A strategy with a
+  // `top_n` knob picks that many; `equal_weight` is the control that buys every name,
+  // which with a large pool puts each position under the minimum order size, so
+  // nothing fills and the result is a flat line. Said here, before the run.
+  const topNSpec = spec?.params.find((p) => p.key === 'top_n')
+  const topN = topNSpec ? Number(overrides.top_n ?? topNSpec.default) : null
+  const perName = symbols.length > 0 ? 100 / symbols.length : 0
+  const minTradePct = Number(form.minTrade)
+  let poolNote = ''
+  let poolWarn = false
+  if (spec && topN != null) {
+    poolNote = `选股池不是买入清单：当前策略每次只从这 ${symbols.length} 只里挑，最多同时持有 ${topN} 只。`
+  } else if (spec?.id === 'equal_weight') {
+    poolNote = `注意：Equal weight 是对照组，它不挑股票，会把池子里的 ${symbols.length} 只全部买入，每只约 ${perName.toFixed(2)}%。`
+    if (Number.isFinite(minTradePct) && perName < minTradePct) {
+      poolNote += `每只的仓位小于最小下单比例 ${minTradePct}%，所以一笔都不会成交。`
+    }
+    poolWarn = symbols.length > 20
+  } else if (spec) {
+    poolNote = '选股池不是买入清单，但当前策略持有的只数不固定，可能很多，见下方的策略说明。'
+  }
 
   function submit() {
     const num = (label: string, s: string) => {
@@ -118,12 +158,17 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
         if (v < p.min || v > p.max) throw new Error(`${p.label} must be between ${p.min} and ${p.max}`)
         params[p.key] = v
       }
+      let maxWeek: number | undefined
+      if (form.maxWeek.trim() !== '') {
+        maxWeek = num('Max trades / week', form.maxWeek)
+        if (!Number.isInteger(maxWeek) || maxWeek < 1) throw new Error('Max trades / week must be a whole number ≥ 1, or empty for no cap')
+      }
       const req: PortfolioRunRequest = {
         symbols,
         strategy: spec.id,
         params,
         days: null,
-        start: form.start || null,
+        start: form.start || yearStartIso(),
         end: form.end || todayIso(),
         starting_cash: num('Starting cash', form.cash),
         fee_bps: num('Fee', form.fee),
@@ -133,6 +178,8 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
         min_trade_pct: num('Min trade', form.minTrade) / 100,
         benchmark: form.benchmark.trim().toUpperCase() || null,
         monthly_target: num('Monthly target', form.target) / 100,
+        // Optional in the binding: left out (undefined, dropped by JSON) = no cap.
+        max_trades_per_week: maxWeek,
       }
       setInvalid(null)
       onRun(req)
@@ -144,19 +191,22 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
   return (
     <div className="panel">
       <div className="panel-row pf-top">
-        <span className="panel-label">Symbols</span>
+        <span className="panel-label" title="选股池：策略只在这些票里挑">
+          Pool
+        </span>
         <div className="pf-symbols">
           <textarea
             className="pf-textarea"
             rows={3}
-            value={form.symbols}
+            value={poolText}
             onChange={(e) => set('symbols', e.target.value)}
             placeholder="NVDA, MSFT, JPM … (comma, space or newline)"
-            aria-label="Symbols"
+            aria-label="Pool of symbols the strategy chooses from"
           />
+          {poolNote && <div className={poolWarn ? 'pf-pool-note warn' : 'pf-pool-note'}>{poolNote}</div>}
           <div className="row pf-universe">
             <span className="dim">
-              {symbols.length} in the box · {universe.length} with stored bars
+              {symbols.length} in the pool · your universe has {listed.length}
             </span>
             {sectors.length > 0 && (
               <>
@@ -174,12 +224,17 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
                 >
                   Add sector
                 </button>
-                <button type="button" className="seg-btn" onClick={() => addSymbols(universe.map((u) => u.symbol))}>
-                  Add all
+                <button
+                  type="button"
+                  className="seg-btn"
+                  title="Reset the pool to every name in config/universe.csv that has stored bars"
+                  onClick={() => set('symbols', listed.join(', '))}
+                >
+                  Whole universe
                 </button>
               </>
             )}
-            <button type="button" className="seg-btn" onClick={() => set('symbols', '')} disabled={!form.symbols}>
+            <button type="button" className="seg-btn" onClick={() => set('symbols', '')} disabled={symbols.length === 0}>
               Clear
             </button>
           </div>
@@ -224,7 +279,9 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
         <input type="date" value={form.start} onChange={(e) => set('start', e.target.value)} aria-label="Start" />
         <span className="dim">to</span>
         <input type="date" value={form.end} onChange={(e) => set('end', e.target.value)} aria-label="End" />
-        <span className="dim">{form.end ? '' : 'empty end = today'}</span>
+        <span className="dim">
+          {[form.start ? '' : 'empty start = Jan 1 this year', form.end ? '' : 'empty end = today'].filter(Boolean).join(' · ')}
+        </span>
       </div>
 
       <div className="panel-row">
@@ -252,6 +309,20 @@ export function Controls({ strategies, universe, runs, currentRunId, running, on
         <label className="numfield" title="When off, negative weights are clamped to 0">
           <input type="checkbox" checked={form.short} onChange={(e) => set('short', e.target.checked)} />
           Allow shorts
+        </label>
+        <label
+          className="numfield"
+          title="One trade = one fill of one symbol. Counted per calendar week (Mon-Sun). Orders over the cap are dropped by the engine."
+        >
+          Max trades / week
+          <input
+            type="number"
+            min={1}
+            step={1}
+            value={form.maxWeek}
+            onChange={(e) => set('maxWeek', e.target.value)}
+            placeholder="no cap"
+          />
         </label>
       </div>
 

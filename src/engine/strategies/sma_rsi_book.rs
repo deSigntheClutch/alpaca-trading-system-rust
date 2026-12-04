@@ -139,6 +139,7 @@ mod tests {
             positions: &positions,
             equity: 1.0,
             day_index: 0,
+            max_gross: 1.0,
         };
         let weights = |s: &SmaRsiBook| -> Vec<(String, f64)> {
             s.targets(&ctx)

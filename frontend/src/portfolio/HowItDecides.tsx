@@ -48,6 +48,11 @@ export function HowItDecides({ spec, cfg }: Props) {
         <li>
           订单在<strong>第二天开盘价</strong>成交：买价上浮 {cfg.slippage_bps} bps，卖价下浮 {cfg.slippage_bps} bps，每边再付 {cfg.fee_bps} bps 手续费。决策只看得到当天及之前的数据，成交价是它没见过的价格。
         </li>
+        {cfg.max_trades_per_week != null && (
+          <li>
+            每个自然周（周一到周日）最多成交 {cfg.max_trades_per_week} 笔，一笔成交算一次操作；超出的单子被丢弃：先保证平仓，再按策略给的顺序。
+          </li>
+        )}
         <li>最后一天收盘决定的单子不成交（没有下一个开盘），在 notes 里注明。</li>
       </ol>
       {spec && (
