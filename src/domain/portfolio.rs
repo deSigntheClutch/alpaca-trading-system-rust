@@ -97,6 +97,17 @@ pub struct PortfolioRunRequest {
     #[serde(default)]
     #[ts(optional)]
     pub max_trades_per_week: Option<u32>,
+    /// Research flag (#121). `Some(false)`: do not write the run file to the store.
+    /// Absent or `true`: write it, as for every run before the flag existed.
+    #[serde(default)]
+    #[ts(optional)]
+    pub persist: Option<bool>,
+    /// Research flag (#121). `Some(false)`: the response carries empty `days` and
+    /// `trades` (config and metrics are complete), for scripts that sweep many runs
+    /// and read only the metrics. Absent or `true`: the full result.
+    #[serde(default)]
+    #[ts(optional)]
+    pub detail: Option<bool>,
 }
 
 fn default_min_trade_pct() -> f64 {

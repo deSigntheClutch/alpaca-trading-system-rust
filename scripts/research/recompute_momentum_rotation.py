@@ -1,11 +1,41 @@
 #!/usr/bin/env python3
-"""Independent re-implementation of the momentum_rotation backtest, for checking the engine.
+"""Independent re-implementation of the momentum_rotation and momentum_guard backtests,
+for checking the engine.
 
 What it is for
     The Rust backtester writes a run file (config, per-day equity/cash/positions/fills,
     metrics). This script re-simulates the same run from the raw daily bars, using only
-    the written rules (engine rules E1-E7, strategy rules S1-S6), and compares every fill
-    and every day's equity and cash against the engine's output.
+    the written rules (engine rules E1-E7; momentum_rotation rules S1-S6; momentum_guard
+    rules G1-G10), and compares every fill and every day's equity and cash against the
+    engine's output. config.strategy picks the strategy; the engine part is shared.
+
+momentum_guard (G1-G10), as implemented in MomentumGuard below
+    G1  need = 253 if blend == 1 else lookback + skip + 1; the strategy sees each
+        symbol's last max(need, trend_sma, regime_sma, 20) bars with ts <= today.
+    G2  k = day_index - offset; k < 0 nothing. k % rebalance_days == 0: rebalance day.
+        Else risk_days > 0 and k % risk_days == 0: signal-check day. equity <= 0: nothing.
+    G3  eligible: last bar is today, >= need bars, window = last need bars spans
+        <= (need - 1) * 1.6 + 10 days, consecutive close ratios in [0.5, 2.0], mean
+        20-bar dollar volume >= min_dollar_volume_m * 1e6 (when > 0), finite strength.
+    G4  blend 0: strength = window[lookback] / window[0] - 1, order by strength desc.
+        blend 1: r_h = window[252] / window[252 - h] - 1 for h in 63/126/252; rank on
+        each (1 = best), order by mean rank asc; strength = mean of the three r_h.
+        Ties by symbol ascending everywhere.
+    G5  risk-on: regime_sma == 0 or SPY (bar today, >= regime_sma bars) closes above
+        its regime_sma mean. uptrend: trend_sma == 0 or >= trend_sma bars and last
+        close above the trend_sma mean.
+    G6  held = qty > 0 and seen; weight = qty * last seen close / equity.
+    G7  rebalance, risk-on, per held (first match): no bar today -> kept; not
+        eligible / not uptrend / strength <= 0 / rank > hold_rank -> exit; else kept.
+    G8  signal check, risk-on, per held: no bar today -> kept; not uptrend -> exit.
+        Risk-off on either kind of day: every held symbol to 0, no entries.
+    G9  slots = top_n - kept; entries = first slots of the order, looking only at ranks
+        <= hold_rank, that are not held, strength > 0 and uptrend.
+    G10 weights as in momentum_rotation (kept keep current weight, scaled to budget;
+        entries min(budget / top_n, free / entries)).
+    For guard runs the script also prints how often each branch fired in its own
+    simulation (risk-off days, exits by reason, refills at a signal check, scaled
+    kept weights, entries capped by free cash).
 
 Independence
     It deliberately shares no code with the Rust engine and was written without reading
@@ -202,15 +232,205 @@ class MomentumRotation:
         return targets
 
 
+# ---------------------------------------------------------------- strategy (G1-G10)
+
+class MomentumGuard:
+    BLEND_HORIZONS = (63, 126, 252)
+
+    def __init__(self, params):
+        self.blend = int(params["blend"])
+        self.lookback = int(params["lookback"])
+        self.skip = int(params["skip"])
+        self.top_n = int(params["top_n"])
+        self.hold_rank = int(params["hold_rank"])
+        self.rebalance_days = int(params["rebalance_days"])
+        self.offset = int(params["offset"])
+        self.risk_days = int(params["risk_days"])
+        self.trend_sma = int(params["trend_sma"])
+        self.regime_sma = int(params["regime_sma"])
+        self.min_dollar_volume_m = float(params["min_dollar_volume_m"])
+        # G1
+        self.need = 253 if self.blend == 1 else self.lookback + self.skip + 1
+        self.history_len = max(self.need, self.trend_sma, self.regime_sma, 20)
+        # Branch counters, filled by targets(); printed by main().
+        self.stats = Counter()
+
+    def window_if_eligible(self, t, seen_bars):
+        """G3 minus the strength check: the last `need` bars when eligible, else None."""
+        if not seen_bars or seen_bars[-1]["ts"] != t:
+            return None
+        if len(seen_bars) < self.need:
+            return None
+        window = seen_bars[-self.need:]
+        span_days = (t - window[0]["ts"]) / MS_PER_DAY
+        if span_days > (self.need - 1) * 1.6 + 10:
+            return None
+        for prev, cur in zip(window, window[1:]):
+            if prev["close"] <= 0:
+                return None
+            ratio = cur["close"] / prev["close"]
+            if not (0.5 <= ratio <= 2.0):
+                return None
+        if self.min_dollar_volume_m > 0:
+            last20 = seen_bars[-20:]
+            mean_dv = sum(b["close"] * b["volume"] for b in last20) / len(last20)
+            if mean_dv < self.min_dollar_volume_m * 1e6:
+                return None
+        if not all(b["close"] > 0 for b in window):
+            return None
+        return window
+
+    def rank_universe(self, t, seen):
+        """G3 + G4: (order, strength) over the eligible symbols."""
+        windows = {}
+        for sym, bars in seen.items():
+            w = self.window_if_eligible(t, bars)
+            if w is not None:
+                windows[sym] = w
+
+        if self.blend == 0:
+            strength = {}
+            for sym, w in windows.items():
+                s = w[self.lookback]["close"] / w[0]["close"] - 1
+                if math.isfinite(s):
+                    strength[sym] = s
+            order = sorted(strength, key=lambda s: (-strength[s], s))
+            return order, strength
+
+        # blend == 1
+        returns = {}
+        for sym, w in windows.items():
+            rs = tuple(w[252]["close"] / w[252 - h]["close"] - 1 for h in self.BLEND_HORIZONS)
+            if all(math.isfinite(r) for r in rs) and math.isfinite(sum(rs) / 3):
+                returns[sym] = rs
+        score = {s: 0.0 for s in returns}
+        for i in range(len(self.BLEND_HORIZONS)):
+            by_h = sorted(returns, key=lambda s: (-returns[s][i], s))
+            for pos, sym in enumerate(by_h):
+                score[sym] += pos + 1
+        score = {s: v / len(self.BLEND_HORIZONS) for s, v in score.items()}
+        order = sorted(score, key=lambda s: (score[s], s))
+        strength = {s: sum(rs) / len(rs) for s, rs in returns.items()}
+        return order, strength
+
+    def risk_on(self, t, seen):
+        """G5 market signal."""
+        if self.regime_sma == 0:
+            return True
+        spy = seen.get("SPY")
+        if not spy or spy[-1]["ts"] != t or len(spy) < self.regime_sma:
+            return False
+        closes = [b["close"] for b in spy[-self.regime_sma:]]
+        return spy[-1]["close"] > sum(closes) / len(closes)
+
+    def uptrend(self, bars):
+        """G5 stock signal; eligibility not required."""
+        if self.trend_sma == 0:
+            return True
+        if len(bars) < self.trend_sma:
+            return False
+        closes = [b["close"] for b in bars[-self.trend_sma:]]
+        return bars[-1]["close"] > sum(closes) / len(closes)
+
+    def targets(self, t, seen, positions, last_close, equity, day_index, max_gross):
+        """Return {symbol: target weight}. Absent symbol = no opinion (no order)."""
+        # G2
+        k = day_index - self.offset
+        if k < 0:
+            return {}
+        if k % self.rebalance_days == 0:
+            kind = "rebalance"
+        elif self.risk_days > 0 and k % self.risk_days == 0:
+            kind = "signal"
+        else:
+            return {}
+        if equity <= 0:
+            return {}
+        self.stats[f"{kind} days"] += 1
+
+        # G6
+        held = sorted(s for s, q in positions.items() if q > 0 and s in seen)
+        if not self.risk_on(t, seen):
+            self.stats[f"risk-off {kind} days"] += 1
+            if held:
+                self.stats[f"risk-off {kind} days with holdings"] += 1
+                self.stats["risk-off exits"] += len(held)
+            return {s: 0.0 for s in held}
+
+        order, strength = self.rank_universe(t, seen)
+        rank = {s: i + 1 for i, s in enumerate(order)}
+
+        budget = min(1.0, max_gross)
+        targets = {}
+        kept = {}
+        for sym in held:
+            bars = seen[sym]
+            weight_now = positions[sym] * bars[-1]["close"] / equity
+            if bars[-1]["ts"] != t:
+                kept[sym] = weight_now
+                self.stats["kept without a bar today"] += 1
+                continue
+            if kind == "rebalance":  # G7
+                if sym not in strength:
+                    reason = "ineligible"
+                elif not self.uptrend(bars):
+                    reason = "trend"
+                elif strength[sym] <= 0:
+                    reason = "momentum"
+                elif rank[sym] > self.hold_rank:
+                    reason = "rank"
+                else:
+                    reason = None
+            else:  # G8
+                reason = None if self.uptrend(bars) else "trend"
+            if reason is None:
+                kept[sym] = weight_now
+            else:
+                targets[sym] = 0.0
+                self.stats[f"{kind} exits: {reason}"] += 1
+
+        # G10
+        kept_sum = sum(kept.values())
+        if kept_sum > budget:
+            self.stats["kept weights scaled"] += 1
+            kept = {s: w * budget / kept_sum for s, w in kept.items()}
+            kept_sum = sum(kept.values())
+        targets.update(kept)
+
+        # G9
+        slots = max(0, self.top_n - len(kept))
+        entries = []
+        for rank, sym in enumerate(order, 1):
+            if len(entries) >= slots or rank > self.hold_rank:
+                break  # entries stay inside the hold band
+            if sym in held:
+                continue
+            if strength[sym] > 0 and self.uptrend(seen[sym]):
+                entries.append(sym)
+        if entries:
+            free = max(0.0, budget - kept_sum)
+            full = budget / self.top_n
+            weight = min(full, free / len(entries))
+            if weight < full:
+                self.stats["entries capped by free cash (days)"] += 1
+            self.stats[f"{kind} entries"] += len(entries)
+            for sym in entries:
+                targets[sym] = weight
+        return targets
+
+
+STRATEGIES = {"momentum_rotation": MomentumRotation, "momentum_guard": MomentumGuard}
+
+
 # ---------------------------------------------------------------- engine (E1-E7)
 
 def simulate(cfg, bars_dir):
-    if cfg["strategy"] != "momentum_rotation":
+    if cfg["strategy"] not in STRATEGIES:
         raise SystemExit(f"unsupported strategy {cfg['strategy']}")
     if cfg.get("allow_short"):
         raise SystemExit("allow_short=true is not covered by these rules")
 
-    strategy = MomentumRotation(cfg["params"])
+    strategy = STRATEGIES[cfg["strategy"]](cfg["params"])
     slip = cfg["slippage_bps"] / 1e4
     fee_rate = cfg["fee_bps"] / 1e4
     min_trade_pct = cfg["min_trade_pct"]
@@ -316,7 +536,7 @@ def simulate(cfg, bars_dir):
             "positions": dict(positions), "fills": day_fills,
         })
 
-    return out_days, non_participants
+    return out_days, non_participants, getattr(strategy, "stats", None)
 
 
 # ---------------------------------------------------------------- comparison
@@ -409,7 +629,7 @@ def main():
     window_end = dt.date.fromisoformat(cfg["window_end"])
     engine_days = [d for d in run["days"] if utc_date(d["ts"]) <= window_end]
 
-    my_days, non_participants = simulate(cfg, args.bars)
+    my_days, non_participants, branch_stats = simulate(cfg, args.bars)
 
     mismatches, fill_mm, max_eq_err, max_cash_err, eng_busy, my_busy = compare(
         engine_days, my_days, cfg["max_trades_per_week"])
@@ -424,6 +644,8 @@ def main():
     print(f"max rel equity err {max_eq_err:.3e}   max cash err (/equity) {max_cash_err:.3e}")
     print(f"busiest ISO week  engine {eng_busy[0]} ({eng_busy[1]} fills)  "
           f"mine {my_busy[0]} ({my_busy[1]} fills)  cap {cfg['max_trades_per_week']}")
+    if branch_stats is not None:
+        print("branches (mine)  " + json.dumps(dict(sorted(branch_stats.items()))))
     print(f"total mismatches {len(mismatches)}")
     for m in mismatches[:3]:
         print("  " + json.dumps(m, default=str))

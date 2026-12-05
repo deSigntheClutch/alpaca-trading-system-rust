@@ -47,4 +47,15 @@ monthly_target: number,
  * At most this many fills (one fill = one operation) per ISO week; orders over
  * the cap are dropped with a note. `None` = no cap.
  */
-max_trades_per_week?: number, };
+max_trades_per_week?: number, 
+/**
+ * Research flag (#121). `Some(false)`: do not write the run file to the store.
+ * Absent or `true`: write it, as for every run before the flag existed.
+ */
+persist?: boolean, 
+/**
+ * Research flag (#121). `Some(false)`: the response carries empty `days` and
+ * `trades` (config and metrics are complete), for scripts that sweep many runs
+ * and read only the metrics. Absent or `true`: the full result.
+ */
+detail?: boolean, };

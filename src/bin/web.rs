@@ -26,7 +26,9 @@
 //! page builds its form from it), `GET /api/portfolio/universe` (every symbol with a
 //! daily bar file, joined with `config/universe.csv`), `POST /api/portfolio/run`
 //! (runs synchronously on a blocking thread, persists, returns the whole
-//! `PortfolioResult`), `GET /api/portfolio/runs` and `/api/portfolio/runs/{id}`. Pure
+//! `PortfolioResult`; a request with `persist: false` writes no file and one with
+//! `detail: false` gets empty `days`/`trades` but full metrics, for research sweeps),
+//! `GET /api/portfolio/runs` and `/api/portfolio/runs/{id}`. Pure
 //! engine over bar files: no model, no broker, nothing that costs money.
 
 use std::collections::HashMap;
@@ -751,6 +753,9 @@ async fn post_portfolio_run(
         monthly_target: req.monthly_target,
         max_trades_per_week: req.max_trades_per_week,
     };
+    // Research flags (#121): absent means the behaviour every caller had before.
+    let persist = req.persist != Some(false);
+    let detail = req.detail != Some(false);
 
     let result = tokio::task::spawn_blocking(move || -> Result<PortfolioResult, ApiError> {
         let io =
@@ -779,7 +784,7 @@ async fn post_portfolio_run(
                 "none of the symbols has a daily bar in that window",
             ));
         }
-        let result = PortfolioResult {
+        let mut result = PortfolioResult {
             run_id: backtest::new_run_id(),
             created_at: chrono::Utc::now().timestamp_millis(),
             config: PortfolioRunConfig {
@@ -804,8 +809,15 @@ async fn post_portfolio_run(
             trades: run.trades,
             metrics: run.metrics,
         };
-        if let Err(e) = PortfolioStore::new(&p.portfolio).write(&result) {
-            tracing::warn!(error = %e, run = %result.run_id, "could not persist portfolio run");
+        if persist {
+            if let Err(e) = PortfolioStore::new(&p.portfolio).write(&result) {
+                tracing::warn!(error = %e, run = %result.run_id, "could not persist portfolio run");
+            }
+        }
+        if !detail {
+            // Metrics were computed from the full days above; only the payload shrinks.
+            result.days.clear();
+            result.trades.clear();
         }
         Ok(result)
     })
@@ -901,5 +913,117 @@ mod tests {
         // The normalised list from validate_portfolio is what gets checked.
         let symbols = validate_portfolio(&request(json!({}))).unwrap();
         assert_eq!(symbols, ["AAPL", "SPY"]);
+    }
+
+    /// Run files in `dir`, sorted (none when the directory does not exist).
+    fn run_files(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn persist_false_writes_no_file_and_detail_false_sends_metrics_only() {
+        let root = std::env::temp_dir().join(format!(
+            "web_portfolio_flags_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (bars_dir, runs_dir) = (root.join("bars"), root.join("runs"));
+        // Three trending names on 80 weekdays, written as the backfill would.
+        let store = BarFileStore::new(&bars_dir);
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let days: Vec<i64> = start
+            .iter_days()
+            .filter(|d| chrono::Datelike::weekday(d).num_days_from_monday() < 5)
+            .take(80)
+            .map(|d| d.and_hms_opt(5, 0, 0).unwrap().and_utc().timestamp_millis())
+            .collect();
+        for (sym, g) in [("AAA", 1.01), ("BBB", 1.004), ("CCC", 0.998)] {
+            let sym = Symbol::from(sym);
+            let series: Vec<Bar> = days
+                .iter()
+                .enumerate()
+                .map(|(i, &ts)| {
+                    let c = 100.0 * f64::powi(g, i as i32);
+                    Bar {
+                        symbol: sym.clone(),
+                        ts,
+                        open: c,
+                        high: c,
+                        low: c,
+                        close: c,
+                        volume: 1_000_000.0,
+                    }
+                })
+                .collect();
+            store.append(&sym, Timeframe::Day1, &series).unwrap();
+        }
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let paths = Paths {
+            backtest: s(&root.join("backtests")),
+            portfolio: s(&runs_dir),
+            events: s(&root.join("events.jsonl")),
+            bars: s(&bars_dir),
+            reports: s(&root.join("reports")),
+            universe: s(&root.join("universe.csv")),
+        };
+        let post = |flags: Value| {
+            let mut v = json!({
+                "symbols": ["AAA", "BBB", "CCC"],
+                "strategy": "momentum_rotation",
+                "params": { "lookback": 20, "skip": 0, "top_n": 2, "hold_rank": 2 },
+                "days": 40,
+                "benchmark": null,
+            });
+            for (k, x) in flags.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            post_portfolio_run(State(paths.clone()), Json(request(v)))
+        };
+
+        // Absent flags: written, full payload.
+        let Json(full) = post(json!({})).await.unwrap();
+        assert_eq!(full.days.len(), 40);
+        assert!(!full.trades.is_empty());
+        assert_eq!(run_files(&runs_dir), [format!("{}.json", full.run_id)]);
+
+        // persist false: same run, nothing new on disk.
+        let Json(quiet) = post(json!({ "persist": false })).await.unwrap();
+        assert_eq!(quiet.days, full.days);
+        assert_eq!(run_files(&runs_dir).len(), 1);
+
+        // detail false (and persist false): empty days and trades, complete metrics
+        // and config.
+        let Json(slim) = post(json!({ "persist": false, "detail": false }))
+            .await
+            .unwrap();
+        assert!(slim.days.is_empty() && slim.trades.is_empty());
+        assert_eq!(slim.metrics, full.metrics);
+        assert_eq!(slim.config.window_start, full.config.window_start);
+        assert_eq!(slim.config.params, full.config.params);
+        assert_eq!(run_files(&runs_dir).len(), 1);
+
+        // detail false alone: the response is slim, the stored file is the full run.
+        let Json(slim) = post(json!({ "detail": false })).await.unwrap();
+        assert!(slim.days.is_empty());
+        let stored = PortfolioStore::new(&runs_dir)
+            .read(&slim.run_id)
+            .unwrap()
+            .unwrap();
+        // Compared by shape: a JSON round trip may move an f64 by one ulp.
+        assert_eq!(stored.days.len(), full.days.len());
+        assert_eq!(stored.trades.len(), full.trades.len());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
