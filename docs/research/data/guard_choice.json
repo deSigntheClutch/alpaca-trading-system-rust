@@ -1,0 +1,49 @@
+{
+ "strategy": "momentum_guard",
+ "key": [
+  "single",
+  252,
+  21,
+  3,
+  3,
+  20,
+  0,
+  0,
+  0
+ ],
+ "label": "L252 S21 \u00b7 top 3, hold to 9 \u00b7 every 20 \u00b7 stock avg off \u00b7 market avg off",
+ "params": {
+  "blend": 0,
+  "lookback": 252,
+  "skip": 21,
+  "top_n": 3,
+  "hold_rank": 9,
+  "rebalance_days": 20,
+  "risk_days": 0,
+  "offset": 0,
+  "trend_sma": 0,
+  "regime_sma": 0,
+  "min_dollar_volume_m": 20
+ },
+ "selected_on_years": [
+  2022,
+  2023,
+  2024,
+  2025,
+  2026
+ ],
+ "floor": 0.0,
+ "neighbour_fraction": 0.0,
+ "sets_clearing_floor": 36,
+ "near_ties": 2,
+ "smoothed_rate": 0.5845522816478074,
+ "own_rate": 0.7711322141080934,
+ "year_means": {
+  "2022": 0.025656333333333333,
+  "2023": 0.4358553333333333,
+  "2024": 2.4615276666666666,
+  "2025": 1.390682,
+  "2026": 0.430055
+ },
+ "worst_cell": -0.09209
+}
