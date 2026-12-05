@@ -457,13 +457,7 @@ pub fn run_portfolio(
         let last_close = b.last_close;
         trades.extend(b.lots.finish(last_day, last_close));
     }
-    trades.sort_by(|a, b| {
-        (a.entry_ts, &a.symbol, a.exit_ts.unwrap_or(i64::MAX)).cmp(&(
-            b.entry_ts,
-            &b.symbol,
-            b.exit_ts.unwrap_or(i64::MAX),
-        ))
-    });
+    sort_trades(&mut trades);
 
     let metrics = summarize(&days, &trades, total_fees, traded_notional, cfg);
     PortfolioRun {
@@ -471,6 +465,147 @@ pub fn run_portfolio(
         trades,
         metrics,
         window: (first_day, last_day),
+        skipped_symbols,
+    }
+}
+
+/// Entry day, then symbol, then exit day (open lots last).
+fn sort_trades(trades: &mut [Trade]) {
+    trades.sort_by(|a, b| {
+        (a.entry_ts, &a.symbol, a.exit_ts.unwrap_or(i64::MAX)).cmp(&(
+            b.entry_ts,
+            &b.symbol,
+            b.exit_ts.unwrap_or(i64::MAX),
+        ))
+    });
+}
+
+/// One account made of K independent sleeves (#121): sleeve i runs `strategies[i]`
+/// through a plain `run_portfolio` with `starting_cash / K` and the rest of `cfg`
+/// unchanged, so `max_trades_per_week` applies inside each sleeve. The result is the
+/// merged account:
+///
+/// - days are zipped by index (the sleeves share the calendar); equity, cash and the
+///   benchmark are sums; positions are merged by symbol (qty, value and unrealized
+///   P&L summed, `avg_cost` the qty-weighted mean, weight and exposures recomputed
+///   on the merged equity);
+/// - fills and notes are concatenated in sleeve order, each prefixed `S{i}: `
+///   (i from 1); trades are concatenated and sorted as `run_portfolio` sorts them;
+/// - metrics come from the same `summarize` over the merged days and trades, with
+///   fees and traded notional summed, so they describe the merged account (its
+///   drawdown is the drawdown of the summed curve, not a mean of the sleeves').
+///
+/// With one strategy this is `run_portfolio` untouched: no prefix, no merge.
+pub fn run_portfolio_sleeves(
+    bars: &HashMap<Symbol, Vec<Bar>>,
+    strategies: &[&dyn PortfolioStrategy],
+    cfg: &PortfolioConfig,
+    window: Window,
+    benchmark: Option<&[Bar]>,
+) -> PortfolioRun {
+    assert!(!strategies.is_empty(), "at least one sleeve");
+    if let [only] = strategies {
+        return run_portfolio(bars, *only, cfg, window, benchmark);
+    }
+    let sleeve_cfg = PortfolioConfig {
+        starting_cash: cfg.starting_cash / strategies.len() as f64,
+        ..cfg.clone()
+    };
+    let runs: Vec<PortfolioRun> = strategies
+        .iter()
+        .map(|s| run_portfolio(bars, *s, &sleeve_cfg, window, benchmark))
+        .collect();
+
+    let n = runs[0].days.len();
+    let mut days: Vec<PortfolioDay> = Vec::with_capacity(n);
+    for d in 0..n {
+        let ts = runs[0].days[d].ts;
+        let mut cash = 0.0;
+        let mut equity = 0.0;
+        let mut benchmark_equity = Some(0.0);
+        let mut fills = Vec::new();
+        let mut notes = Vec::new();
+        let mut merged: Vec<PositionSnap> = Vec::new();
+        for (i, run) in runs.iter().enumerate() {
+            assert_eq!(run.days.len(), n, "sleeves share the calendar");
+            let day = &run.days[d];
+            assert_eq!(day.ts, ts, "sleeves share the calendar");
+            cash += day.cash;
+            equity += day.equity;
+            benchmark_equity = benchmark_equity
+                .zip(day.benchmark_equity)
+                .map(|(a, b)| a + b);
+            let tag = format!("S{}: ", i + 1);
+            fills.extend(day.fills.iter().map(|f| FillRecord {
+                reason: format!("{tag}{}", f.reason),
+                ..f.clone()
+            }));
+            notes.extend(day.notes.iter().map(|x| format!("{tag}{x}")));
+            // Summed as they come; `avg_cost` holds Σ qty·avg_cost until the end.
+            for p in &day.positions {
+                match merged.iter_mut().find(|m| m.symbol == p.symbol) {
+                    Some(m) => {
+                        m.qty += p.qty;
+                        m.value += p.value;
+                        m.unrealized_pnl += p.unrealized_pnl;
+                        m.avg_cost += p.qty * p.avg_cost;
+                    }
+                    None => merged.push(PositionSnap {
+                        avg_cost: p.qty * p.avg_cost,
+                        ..p.clone()
+                    }),
+                }
+            }
+        }
+        // record_day lists positions in book order, which is symbol order.
+        merged.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        let frac = |v: f64| if equity > 0.0 { v / equity } else { 0.0 };
+        let (mut gross, mut net) = (0.0, 0.0);
+        for m in merged.iter_mut() {
+            gross += m.value.abs();
+            net += m.value;
+            m.weight = frac(m.value);
+            m.avg_cost = if m.qty != 0.0 {
+                m.avg_cost / m.qty
+            } else {
+                0.0
+            };
+        }
+        let positions = merged;
+        days.push(PortfolioDay {
+            ts,
+            equity,
+            cash,
+            gross_exposure: frac(gross),
+            net_exposure: frac(net),
+            positions,
+            fills,
+            notes,
+            benchmark_equity,
+        });
+    }
+
+    let total_fees: f64 = runs.iter().map(|r| r.metrics.total_fees).sum();
+    let traded_notional: f64 = runs
+        .iter()
+        .map(|r| {
+            r.days
+                .iter()
+                .flat_map(|d| &d.fills)
+                .map(|f| f.notional)
+                .sum::<f64>()
+        })
+        .sum();
+    let window = runs[0].window;
+    let skipped_symbols = runs[0].skipped_symbols.clone();
+    let mut trades: Vec<Trade> = runs.into_iter().flat_map(|r| r.trades).collect();
+    sort_trades(&mut trades);
+    let metrics = summarize(&days, &trades, total_fees, traded_notional, cfg);
+    PortfolioRun {
+        days,
+        trades,
+        metrics,
+        window,
         skipped_symbols,
     }
 }
@@ -673,6 +808,7 @@ fn empty_run(skipped_symbols: Vec<String>) -> PortfolioRun {
             worst_month: 0.0,
             months_hitting_target: 0,
             max_trades_in_week: 0,
+            fills: 0,
         },
         window: (0, 0),
         skipped_symbols,
@@ -756,6 +892,7 @@ fn summarize(
         months_hitting_target: rets().filter(|r| *r >= cfg.monthly_target).count() as u32,
         monthly,
         max_trades_in_week: max_fills_in_a_week(days),
+        fills: days.iter().map(|d| d.fills.len() as u32).sum(),
     }
 }
 
@@ -1692,6 +1829,153 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.contains("weekly trade cap")));
+    }
+
+    // ---- sleeves ------------------------------------------------------------------
+
+    /// A rises then falls; B is flat then drops: sleeve 1 (all in A from day 0) and
+    /// sleeve 2 (half A, half B from day 2) draw down at different times.
+    fn two_sleeve_bars() -> HashMap<Symbol, Vec<Bar>> {
+        let a = [
+            100.0, 100.0, 110.0, 120.0, 90.0, 90.0, 100.0, 100.0, 105.0, 105.0,
+        ];
+        let b = [
+            100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 80.0, 80.0, 82.0, 82.0,
+        ];
+        let oc = |cs: &[f64]| cs.iter().map(|&c| (c, c)).collect::<Vec<_>>();
+        map(vec![series("A", 0, &oc(&a)), series("B", 0, &oc(&b))])
+    }
+
+    #[test]
+    fn sleeves_merge_by_symbol_and_measure_the_merged_curve() {
+        let bars = two_sleeve_bars();
+        let s1 =
+            strat(|ctx: &StrategyContext| (ctx.day_index == 0).then(|| vec![target("A", 1.0)]));
+        let s2 = strat(|ctx: &StrategyContext| {
+            (ctx.day_index == 2).then(|| vec![target("A", 0.5), target("B", 0.5)])
+        });
+        let c = PortfolioConfig {
+            fee_bps: 10.0,
+            ..cfg()
+        };
+        let merged = run_portfolio_sleeves(&bars, &[&s1, &s2], &c, Window::Days(10), None);
+        let half = PortfolioConfig {
+            starting_cash: 50_000.0,
+            ..c.clone()
+        };
+        let r1 = run_portfolio(&bars, &s1, &half, Window::Days(10), None);
+        let r2 = run_portfolio(&bars, &s2, &half, Window::Days(10), None);
+
+        assert_eq!(merged.days.len(), 10);
+        for (i, d) in merged.days.iter().enumerate() {
+            let (x, y) = (&r1.days[i], &r2.days[i]);
+            assert_eq!(d.ts, x.ts);
+            assert_eq!(d.equity, x.equity + y.equity, "day {i}");
+            assert_eq!(d.cash, x.cash + y.cash, "day {i}");
+            let marked: f64 = d.positions.iter().map(|p| p.qty * p.price).sum();
+            assert!(close(d.equity, d.cash + marked), "day {i}");
+            let gross: f64 = d.positions.iter().map(|p| p.value.abs()).sum();
+            assert!(close(d.gross_exposure, gross / d.equity), "day {i}");
+            let w: f64 = d.positions.iter().map(|p| p.weight).sum();
+            assert!(close(d.net_exposure, w), "day {i}");
+        }
+        // From day 3 both sleeves hold A: one merged row. Sleeve 1 bought 500 at
+        // 100; sleeve 2 sized 25,000 / 110 shares on day 2's close and paid 120
+        // (avg_cost is the entry price, fees excluded).
+        let d = &merged.days[3];
+        assert_eq!(
+            d.positions
+                .iter()
+                .map(|p| p.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        let pa = &d.positions[0];
+        let a1 = &r1.days[3].positions[0];
+        let a2 = r2.days[3]
+            .positions
+            .iter()
+            .find(|p| p.symbol == "A")
+            .unwrap();
+        assert!(close(pa.qty, a1.qty + a2.qty));
+        assert!(close(pa.value, a1.value + a2.value));
+        assert!(close(
+            pa.unrealized_pnl,
+            a1.unrealized_pnl + a2.unrealized_pnl
+        ));
+        assert!(close(
+            pa.avg_cost,
+            (a1.qty * a1.avg_cost + a2.qty * a2.avg_cost) / (a1.qty + a2.qty)
+        ));
+        assert!(
+            close(pa.avg_cost, 106.25),
+            "(500·100 + 227.27·120) / 727.27"
+        );
+        assert_eq!(pa.price, 120.0);
+        assert!(close(pa.weight, pa.value / d.equity));
+
+        // Fills: sleeve order, tagged.
+        let tagged: Vec<String> = merged
+            .days
+            .iter()
+            .flat_map(|d| d.fills.iter().map(|f| f.reason.clone()))
+            .collect();
+        assert_eq!(tagged, ["S1: test A", "S2: test A", "S2: test B"]);
+        assert!(merged.days[2]
+            .notes
+            .contains(&"S2: A: 0.0% → 50.0% — test A".to_string()));
+        assert_eq!(merged.metrics.fills, 3);
+        assert_eq!(r1.metrics.fills + r2.metrics.fills, 3);
+
+        // Metrics describe the summed curve.
+        let curve: Vec<f64> = merged.days.iter().map(|d| d.equity).collect();
+        let dd = metrics::max_drawdown(&curve);
+        assert!(close(merged.metrics.max_drawdown, dd));
+        let mean_dd = (r1.metrics.max_drawdown + r2.metrics.max_drawdown) / 2.0;
+        assert!(
+            (dd - mean_dd).abs() > 1e-3,
+            "merged {dd} vs mean of sleeves {mean_dd}"
+        );
+        assert!(close(
+            merged.metrics.total_return,
+            curve.last().unwrap() / 100_000.0 - 1.0
+        ));
+        assert!(close(
+            merged.metrics.total_fees,
+            r1.metrics.total_fees + r2.metrics.total_fees
+        ));
+        let notional: f64 = merged
+            .days
+            .iter()
+            .flat_map(|d| &d.fills)
+            .map(|f| f.notional)
+            .sum();
+        assert!(close(
+            merged.metrics.turnover,
+            notional / mean(curve.iter().copied())
+        ));
+        assert_eq!(merged.metrics.max_trades_in_week, 3, "both sleeves' fills");
+        assert_eq!(merged.trades.len(), r1.trades.len() + r2.trades.len());
+        let mut want = r1.trades.clone();
+        want.extend(r2.trades.clone());
+        sort_trades(&mut want);
+        assert_eq!(merged.trades, want);
+    }
+
+    #[test]
+    fn one_sleeve_is_run_portfolio_untouched() {
+        let bars = two_sleeve_bars();
+        let s = strat(|ctx: &StrategyContext| {
+            ctx.day_index
+                .is_multiple_of(3)
+                .then(|| vec![target("A", 0.6), target("B", 0.3)])
+        });
+        let one = run_portfolio_sleeves(&bars, &[&s], &cfg(), Window::Days(10), None);
+        let plain = run_portfolio(&bars, &s, &cfg(), Window::Days(10), None);
+        assert!(plain.metrics.fills > 0);
+        assert_eq!(one.days, plain.days, "no S1 prefix, no merge");
+        assert_eq!(one.trades, plain.trades);
+        assert_eq!(one.metrics, plain.metrics);
     }
 
     #[test]

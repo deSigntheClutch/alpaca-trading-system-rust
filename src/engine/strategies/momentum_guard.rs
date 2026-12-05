@@ -13,6 +13,23 @@
 //! - **Signal-check days** (`risk_days`): between rebalances the two signals are
 //!   checked every `risk_days` sessions. Such a day sells only on a signal (never on
 //!   rank or momentum) and refills empty slots by rank.
+//! - **Volatility target** (`vol_target_pct`, rule V): on a risk-on decision day,
+//!   after the rules above, the planned book's annualised volatility over the last
+//!   `VOL_WINDOW` daily returns, ending with today's, is replayed from its planned
+//!   weights. Let g = `min(1, target / vol)` of the budget. Planned exposure more than
+//!   `VOL_BAND` above g: every planned weight is scaled down to it. More than
+//!   `VOL_BAND` below: each planned weight is topped up towards it, but never past
+//!   one slot (budget / `top_n`) and never past its own share of g; what is still
+//!   missing stays in cash. Exits are never touched. 0 = off.
+//!
+//!   Why today's return is in: the rule is a crash signal, and the decision is made
+//!   at today's close, which is known. Leaving it out made the signal a day late.
+//!   Why the top-up is capped: an uncapped top-up multiplied every weight by g / S,
+//!   so a single qualifying name in a calm market became 100% of the book. Scaling
+//!   up should restore positions the rule cut, not concentrate into one name.
+//! - **Sleeves** (`sleeves`): only validated here (it must divide
+//!   `rebalance_days`). The web handler builds one copy of the strategy per sleeve
+//!   with staggered offsets and runs them through `run_portfolio_sleeves`.
 //!
 //! With `blend = 0`, `trend_sma = 0` and `risk_days = 0` the strategy is
 //! `momentum_rotation`, reason text included; the differential test below pins that
@@ -20,9 +37,13 @@
 //! functions (`super::eligible_window`, `super::regime_risk_on`,
 //! `super::hold_band_book`), so the two cannot drift apart silently.
 //!
+//! (`vol_target_pct = 0` and `sleeves = 1` are needed for that too; both are the
+//! defaults.)
+//!
 //! Fixed constants, not tunable on purpose: `HORIZONS = [63, 126, 252]`,
 //! `REGIME_SYMBOL = "SPY"`, `ADV_DAYS = 20`, `MAX_DAILY_RATIO = 2.0` (see
-//! `momentum_rotation` for why the last three are what they are).
+//! `momentum_rotation` for why the last three are what they are), `VOL_WINDOW = 20`
+//! and `VOL_BAND = 0.15`.
 //!
 //! Survivorship: the universe is today's list of stored symbols, so names that died
 //! during the window are missing and the result reads better than reality would.
@@ -41,20 +62,27 @@ pub use super::{ADV_DAYS, MAX_DAILY_RATIO, REGIME_SYMBOL};
 pub const ID: &str = "momentum_guard";
 /// The blended ranking's horizons, in sessions: about 3, 6 and 12 months.
 pub const HORIZONS: [usize; 3] = [63, 126, 252];
+/// Rule V: daily book returns in the volatility estimate, the last ending today. They
+/// need `VOL_WINDOW + 1` closes per name.
+pub const VOL_WINDOW: usize = 20;
+/// Rule V: no change while the planned exposure is within ±15% of the target.
+pub const VOL_BAND: f64 = 0.15;
 
 pub fn spec() -> StrategySpec {
     StrategySpec {
         id: ID.into(),
         name: "Momentum with two guard signals".into(),
-        description: "从选股池里挑最强的几只，配两个下跌信号：每隔几天把池子里的票按涨幅排名，买最靠前的 top_n 只，掉出前 hold_rank 名才换。大盘信号（regime_sma）：SPY 跌破自己的长期均线就全部卖出拿现金。个股信号（trend_sma）：一只票跌破自己的均线就卖、不买。".into(),
+        description: "从选股池里挑最强的几只，配两个下跌信号：每隔几天把池子里的票按涨幅排名，买最靠前的 top_n 只，掉出前 hold_rank 名才换。大盘信号（regime_sma）：SPY 跌破自己的长期均线就全部卖出拿现金。个股信号（trend_sma）：一只票跌破自己的均线就卖、不买。还可以把本金分成几份错开调仓（sleeves），并按组合自身的波动自动增减仓位（vol_target_pct）。".into(),
         steps: vec![
             "调仓日：每隔 rebalance_days 个交易日的收盘（offset 是从第几天开始数）。信号检查日：每隔 risk_days 个交易日的收盘，0 表示只在调仓日检查。决定的单子第二天开盘成交。".into(),
             "大盘信号：regime_sma > 0 时，SPY 收盘价低于它自己最近 regime_sma 天的均线，就全部卖出拿现金，不开新仓。".into(),
             "个股信号：trend_sma > 0 时，一只票的收盘价低于它自己最近 trend_sma 天的均线，持有的就卖，没持有的不买。".into(),
+            "波动目标：vol_target_pct > 0 时，每个决定日按计划中的持仓比例回算这个组合最近 20 个交易日的年化波动。高于目标，就把所有仓位按比例缩到「目标 ÷ 实际波动」，其余拿现金；波动回落再把仓位补回来，但每只票最多补到一份（净值的 1/top_n）。偏离不到 15% 时不动。这是第三个、也是最快的下跌信号：这类票在大跌之前，波动通常已经先放大了。".into(),
             "排名：blend = 1 时，过去 63、126、252 个交易日三段涨幅各自排名，取平均名次；blend = 0 时，跳过最近 skip 天，按之前 lookback 天的涨幅排名。能参与排名的条件：今天有行情、有足够长的连续日线、最近 20 天日均成交额 ≥ min_dollar_volume_m 百万美元、窗口里没有单日涨超 100% 或跌超 50% 的异常日。".into(),
             "调仓日还会卖出：排名掉出前 hold_rank 名的、涨幅不为正的、不再合格的。信号检查日不因为排名换仓。".into(),
             "有空位时，在排名前 hold_rank 名里从前到后买入还没持有、涨幅为正、通过个股信号的票，直到持仓数达到 top_n；找不到合适的就空着拿现金。每个新仓位 = 净值的 1/top_n；现金不够就把可用现金平分。继续持有的仓位不动。".into(),
             "risk_days 必须能整除 rebalance_days。两者都不小于 5 时，一周之内最多一个决定日，最多 top_n 卖加 top_n 买，每周不超过 10 笔成交；设得更小时由引擎的每周上限兜底。".into(),
+            "分份：sleeves > 1 时，本金平均分成几份，每一份都按同样的规则独立运作，调仓日依次错开 rebalance_days ÷ sleeves 个交易日。页面上看到的是几份合起来的账户；成交原因前面的 S1、S2 表示它属于第几份。每周成交上限是对每一份单独计算的。".into(),
         ],
         reason_help: "buy 后面是买入时的排名和涨幅；hold 表示继续持有；exit 后面是卖出原因：risk-off 是大盘信号，below its N-day average 是个股信号，其余是排名、涨幅或数据检查。带 signal check 的是信号检查日做的决定。".into(),
         params: vec![
@@ -69,6 +97,8 @@ pub fn spec() -> StrategySpec {
             param("trend_sma", "Stock trend average (sessions)", 50.0, (0.0, 250.0), true, "Sell a holding, and never buy a name, whose close is below its own N-day average. 0 = off."),
             param("regime_sma", "SPY regime average (sessions)", 200.0, (0.0, 300.0), true, "Risk-off below SPY's N-day average: sell everything, buy nothing. 0 = off (and SPY is not required)."),
             param("min_dollar_volume_m", "Min daily dollar volume ($M)", 20.0, (0.0, 10_000.0), false, "Mean close × volume over the last 20 sessions. 0 = off."),
+            param("vol_target_pct", "Volatility target (% a year)", 0.0, (0.0, 200.0), false, "On a risk-on decision day, scale the planned book so its last-20-session volatility, annualised, is about this. 0 = off."),
+            param("sleeves", "Sleeves", 1.0, (1.0, 8.0), true, "Split the capital into N copies of these rules whose rebalance days are staggered by rebalance_days / N sessions. Must divide rebalance_days."),
         ],
     }
 }
@@ -90,6 +120,11 @@ pub struct MomentumGuard {
     /// The market signal's average on `REGIME_SYMBOL`; 0 = off.
     pub regime_sma: usize,
     pub min_dollar_volume_m: f64,
+    /// Rule V's annualised volatility target, in percent; 0 = off.
+    pub vol_target_pct: f64,
+    /// Sleeve count. Validated against `rebalance_days`, otherwise unused here: the
+    /// web handler builds one strategy per sleeve.
+    pub sleeves: usize,
 }
 
 /// What kind of decision day `ctx.day_index` is.
@@ -126,6 +161,8 @@ impl MomentumGuard {
             trend_sma: count(p, "trend_sma"),
             regime_sma: count(p, "regime_sma"),
             min_dollar_volume_m: p["min_dollar_volume_m"],
+            vol_target_pct: p["vol_target_pct"],
+            sleeves: count(p, "sleeves"),
         };
         if s.hold_rank < s.top_n {
             return Err(format!(
@@ -143,6 +180,12 @@ impl MomentumGuard {
             return Err(format!(
                 "risk_days must divide rebalance_days (got risk_days {}, rebalance_days {}): signal checks sit on a fixed grid inside each cycle; 0 turns them off",
                 s.risk_days, s.rebalance_days
+            ));
+        }
+        if !s.rebalance_days.is_multiple_of(s.sleeves) {
+            return Err(format!(
+                "sleeves must divide rebalance_days (got sleeves {}, rebalance_days {}): each sleeve rebalances rebalance_days / sleeves sessions after the previous one",
+                s.sleeves, s.rebalance_days
             ));
         }
         Ok(s)
@@ -250,6 +293,100 @@ impl MomentumGuard {
         }
     }
 
+    /// The planned book's annualised volatility for rule V: the population standard
+    /// deviation of its last `VOL_WINDOW` daily returns, times √252. With mᵢ the
+    /// number of closes the context shows for planned name i (so cᵢ[mᵢ − 1] is the
+    /// latest), the return at step j (`VOL_WINDOW` down to 1) is
+    /// Σ (wᵢ / S) · (cᵢ[mᵢ − j] / cᵢ[mᵢ − j − 1] − 1). Step j = 1 is today's return
+    /// (known at the decision, which is made at today's close); step j = `VOL_WINDOW`
+    /// reads cᵢ[mᵢ − 21], so a name needs `VOL_WINDOW + 1` closes and one with fewer
+    /// adds 0 to every step. Steps line up by position in each name's own bars, not
+    /// by date.
+    fn book_vol(ctx: &StrategyContext, planned: &[(&Symbol, f64)], s: f64) -> f64 {
+        let mut rets = [0.0; VOL_WINDOW];
+        for (sym, w) in planned {
+            let Some(c) = ctx.bars.get(*sym) else {
+                continue;
+            };
+            let m = c.len();
+            if m < VOL_WINDOW + 1 {
+                continue;
+            }
+            // m ≥ 21 and j ≤ 20, so m − j − 1 ≥ 0: every step reads two real closes.
+            for (k, j) in (1..=VOL_WINDOW).rev().enumerate() {
+                rets[k] += (w / s) * (c[m - j].close / c[m - j - 1].close - 1.0);
+            }
+        }
+        let mean = rets.iter().sum::<f64>() / VOL_WINDOW as f64;
+        let var = rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / VOL_WINDOW as f64;
+        var.sqrt() * 252f64.sqrt()
+    }
+
+    /// Rule V on a risk-on book. S = the planned (weight > 0) exposure, budget =
+    /// `min(1, max_gross)`, g = budget · `min(1, target / vol)`.
+    ///
+    /// - S > (1 + `VOL_BAND`) · g: every planned weight is multiplied by g / S.
+    /// - S < (1 − `VOL_BAND`) · g: with slot = budget / `top_n`, each planned weight w
+    ///   becomes `min(w · g / S, max(w, slot))`. A name below one slot rises to at most
+    ///   one slot; a name at or above a slot is left alone; the rest stays in cash.
+    ///   Each weight is at most its proportional share w · g / S, so the book never
+    ///   ends above g. The cap is there because the uncapped version turned one
+    ///   qualifying name in a calm market into 100% of the book: the top-up is meant
+    ///   to restore what the rule cut, not to concentrate.
+    /// - Otherwise nothing changes. Exits (weight 0) are always left alone.
+    ///
+    /// vol = 0 (flat prices) gives g = budget, as the rule says. A non-finite vol (a
+    /// zero close in the window makes a return infinite) is a case the rule does not
+    /// cover: there is no number to scale by, so the book is left as it is.
+    fn vol_target(&self, ctx: &StrategyContext, book: &mut [Target]) {
+        if self.vol_target_pct <= 0.0 {
+            return;
+        }
+        let planned: Vec<(&Symbol, f64)> = book
+            .iter()
+            .filter(|t| t.weight > 0.0)
+            .map(|t| (&t.symbol, t.weight))
+            .collect();
+        let s: f64 = planned.iter().map(|(_, w)| w).sum();
+        if s <= 0.0 {
+            return;
+        }
+        let vol = Self::book_vol(ctx, &planned, s);
+        if !vol.is_finite() {
+            return; // a non-positive close somewhere: no number to act on
+        }
+        let budget = ctx.max_gross.min(1.0);
+        let g = if vol > 0.0 {
+            budget * (self.vol_target_pct / 100.0 / vol).min(1.0)
+        } else {
+            budget
+        };
+        let head = format!(
+            " · vol target: book {:.0}% vs {:.0}%",
+            vol * 100.0,
+            self.vol_target_pct
+        );
+        if s > (1.0 + VOL_BAND) * g {
+            let suffix = format!("{head}, exposure to {:.0}%", g * 100.0);
+            for t in book.iter_mut().filter(|t| t.weight > 0.0) {
+                t.weight *= g / s;
+                t.reason.push_str(&suffix);
+            }
+        } else if s < (1.0 - VOL_BAND) * g {
+            let slot = budget / self.top_n as f64;
+            let suffix = format!("{head}, topped up");
+            for t in book.iter_mut().filter(|t| t.weight > 0.0) {
+                let w = (t.weight * g / s).min(t.weight.max(slot));
+                // g / S > 1 / (1 − VOL_BAND) here, so w ≥ the old weight, and equal
+                // exactly when the old weight is at or above a slot.
+                if w != t.weight {
+                    t.weight = w;
+                    t.reason.push_str(&suffix);
+                }
+            }
+        }
+    }
+
     /// The momentum part of a reason, e.g. `mom(126,21) +12.3%` or
     /// `blend 3m +4.0% 6m +9.1% 12m +30.2%`.
     fn desc(&self, r: &Ranked) -> String {
@@ -273,10 +410,19 @@ impl PortfolioStrategy for MomentumGuard {
     }
 
     fn lookback(&self) -> usize {
+        // Rule V reads VOL_WINDOW + 1 closes (20 returns ending today); only asked for
+        // when it is on, so a run with it off sees exactly the bars it saw before rule
+        // V existed.
+        let vol = if self.vol_target_pct > 0.0 {
+            VOL_WINDOW + 1
+        } else {
+            0
+        };
         self.need()
             .max(self.trend_sma)
             .max(self.regime_sma)
             .max(ADV_DAYS)
+            .max(vol)
     }
 
     fn required_symbols(&self) -> Vec<Symbol> {
@@ -403,13 +549,9 @@ impl PortfolioStrategy for MomentumGuard {
             })
             .collect();
 
-        Some(hold_band_book(
-            exits,
-            kept,
-            entries,
-            self.top_n,
-            ctx.max_gross,
-        ))
+        let mut book = hold_band_book(exits, kept, entries, self.top_n, ctx.max_gross);
+        self.vol_target(ctx, &mut book);
+        Some(book)
     }
 }
 
@@ -439,6 +581,8 @@ mod tests {
             trend_sma: 0,
             regime_sma: 0,
             min_dollar_volume_m: 0.0,
+            vol_target_pct: 0.0,
+            sleeves: 1,
         }
     }
 
@@ -1141,6 +1285,8 @@ mod tests {
             ("trend_sma", 50.0, 0.0, 250.0, true),
             ("regime_sma", 200.0, 0.0, 300.0, true),
             ("min_dollar_volume_m", 20.0, 0.0, 10_000.0, false),
+            ("vol_target_pct", 0.0, 0.0, 200.0, false),
+            ("sleeves", 1.0, 1.0, 8.0, true),
         ];
         let params = spec().params;
         assert_eq!(params.len(), want.len());
@@ -1187,6 +1333,447 @@ mod tests {
         assert!((w["B"] + w["C"] - 1.0).abs() < 1e-9);
         assert!((w["B"] / w["C"] - 2.0).abs() < 1e-9);
         assert_eq!(w["A"], 0.0);
+    }
+
+    // ---- rule V, the volatility target -------------------------------------------
+
+    /// 26 bars (today = day 25) whose daily returns alternate +`up` (odd days) and
+    /// −`down` (even days): the last 20 returns are ten of each.
+    fn zigzag(sym: &str, up: f64, down: f64) -> Vec<Bar> {
+        let mut closes = vec![100.0];
+        for i in 1..26 {
+            let last = closes[i - 1];
+            closes.push(if i % 2 == 1 {
+                last * (1.0 + up)
+            } else {
+                last * (1.0 - down)
+            });
+        }
+        bars(sym, &closes)
+    }
+
+    const V_TODAY: i64 = 25 * DAY;
+
+    fn voltarget(top_n: usize, hold_rank: usize, pct: f64) -> MomentumGuard {
+        MomentumGuard {
+            vol_target_pct: pct,
+            ..strat(top_n, hold_rank)
+        }
+    }
+
+    /// Hold `w` of 100k equity in `sym` (at its last close).
+    fn hold_at<'a>(u: &HashMap<Symbol, Vec<Bar>>, sym: &'a str, w: f64) -> (&'a str, f64) {
+        let close = u[&Symbol::from(sym)].last().unwrap().close;
+        (sym, w * 100_000.0 / close)
+    }
+
+    fn decide_v(
+        s: &MomentumGuard,
+        u: &HashMap<Symbol, Vec<Bar>>,
+        held: &[(&str, f64)],
+    ) -> Vec<Target> {
+        decide(s, u, V_TODAY, 0, held, 100_000.0).unwrap()
+    }
+
+    /// ±2%/−1% zigzag: returns +0.02 ×10 and −0.01 ×10, mean 0.005, population
+    /// standard deviation exactly 0.015, so vol = 0.015 · √252 = 23.81%. A 12% target
+    /// gives g = 0.12 / 0.2381176 = 0.5039526. A sample deviation (÷19) would give
+    /// 0.4911923, and no √252 would give no scaling at all.
+    const HAND_G: f64 = 0.503_952_630_678_969_6;
+
+    #[test]
+    fn a_volatile_book_is_scaled_to_target_over_vol_by_hand() {
+        let u = universe(vec![zigzag("A", 0.02, 0.01)]);
+        let book = decide_v(&voltarget(1, 1, 12.0), &u, &[]);
+        assert_eq!(syms(&book), ["A"]);
+        assert!((book[0].weight - HAND_G).abs() < 1e-9, "{}", book[0].weight);
+        assert_eq!(
+            reason(&book, "A"),
+            "buy: mom(4,1) +2.0%, rank 1/1 · vol target: book 24% vs 12%, exposure to 50%"
+        );
+        // Off: the same book at full size, reason untouched.
+        let off = decide_v(&voltarget(1, 1, 0.0), &u, &[]);
+        assert_eq!(rows(&off), [("A", 1.0)]);
+        assert_eq!(reason(&off, "A"), "buy: mom(4,1) +2.0%, rank 1/1");
+        // And the strategy asks for the 21 closes it reads.
+        assert_eq!(voltarget(1, 1, 12.0).lookback(), VOL_WINDOW + 1);
+        assert_eq!(voltarget(1, 1, 0.0).lookback(), ADV_DAYS, "off: as before");
+    }
+
+    #[test]
+    fn a_calm_book_is_left_alone() {
+        // +0.2% / −0.1%: vol 2.4%, under a 12% target: g = 1 = S.
+        let u = universe(vec![zigzag("A", 0.002, 0.001)]);
+        let book = decide_v(&voltarget(1, 1, 12.0), &u, &[]);
+        assert_eq!(rows(&book), [("A", 1.0)]);
+        assert_eq!(reason(&book, "A"), "buy: mom(4,1) +0.2%, rank 1/1");
+    }
+
+    #[test]
+    fn inside_the_dead_band_nothing_changes_on_either_side() {
+        // g = 0.50395: the band is 0.42836 .. 0.57955.
+        let u = universe(vec![zigzag("A", 0.02, 0.01)]);
+        let s = voltarget(1, 1, 12.0);
+        let kept = "hold: mom(4,1) +2.0%, rank 1/1 (hold while <= 1)";
+        for w in [0.57, 0.43] {
+            let book = decide_v(&s, &u, &[hold_at(&u, "A", w)]);
+            assert!((book[0].weight - w).abs() < 1e-12, "{w}");
+            assert_eq!(reason(&book, "A"), kept);
+        }
+        // Above the band: scaled down to g.
+        let book = decide_v(&s, &u, &[hold_at(&u, "A", 0.59)]);
+        assert!((book[0].weight - HAND_G).abs() < 1e-9);
+        assert_eq!(
+            reason(&book, "A"),
+            format!("{kept} · vol target: book 24% vs 12%, exposure to 50%")
+        );
+        // Below it: topped up. top_n 1, so slot = 1 and the cap is w · g / S = g.
+        let book = decide_v(&s, &u, &[hold_at(&u, "A", 0.42)]);
+        assert!((book[0].weight - HAND_G).abs() < 1e-9);
+        assert_eq!(
+            reason(&book, "A"),
+            format!("{kept} · vol target: book 24% vs 12%, topped up")
+        );
+    }
+
+    #[test]
+    fn a_scaled_down_book_is_scaled_back_up_when_vol_falls() {
+        let s = voltarget(1, 1, 12.0);
+        let wild = universe(vec![zigzag("A", 0.02, 0.01)]);
+        let down = decide_v(&s, &wild, &[]);
+        assert!((down[0].weight - HAND_G).abs() < 1e-9);
+        // Later: held at that weight, the stock has calmed down. g = 1, S = 0.504.
+        // top_n 1, so slot = 1: min(0.504 · 1 / 0.504, max(0.504, 1)) = 1.
+        let calm = universe(vec![zigzag("A", 0.002, 0.001)]);
+        let up = decide_v(&s, &calm, &[hold_at(&calm, "A", HAND_G)]);
+        assert!((up[0].weight - 1.0).abs() < 1e-12);
+        assert_eq!(
+            reason(&up, "A"),
+            "hold: mom(4,1) +0.2%, rank 1/1 (hold while <= 1) · vol target: book 2% vs 12%, topped up"
+        );
+    }
+
+    #[test]
+    fn entries_and_kept_names_are_scaled_together_and_exits_are_untouched() {
+        // A held at 50%, B enters at 50%; both zigzag the same way, so the book does
+        // too: g = HAND_G, S = 1. X falls and is sold on momentum.
+        let mut u = universe(vec![zigzag("A", 0.02, 0.01), zigzag("B", 0.02, 0.01)]);
+        let falling: Vec<f64> = (0..26).map(|i| 200.0 - i as f64).collect();
+        u.insert(Symbol::from("X"), bars("X", &falling));
+        let s = voltarget(2, 3, 12.0);
+        let book = decide_v(&s, &u, &[hold_at(&u, "A", 0.5), ("X", 10.0)]);
+        assert_eq!(syms(&book), ["X", "B", "A"]);
+        let w: HashMap<&str, f64> = rows(&book).into_iter().collect();
+        assert_eq!(w["X"], 0.0);
+        assert_eq!(reason(&book, "X"), "exit: momentum -2.2% is not positive");
+        for k in ["A", "B"] {
+            assert!((w[k] - 0.5 * HAND_G).abs() < 1e-9, "{k} {}", w[k]);
+            assert!(reason(&book, k).ends_with(" · vol target: book 24% vs 12%, exposure to 50%"));
+        }
+    }
+
+    #[test]
+    fn rule_v_does_not_run_on_a_risk_off_day() {
+        let s = MomentumGuard {
+            regime_sma: 3,
+            ..voltarget(1, 1, 12.0)
+        };
+        let mut u = universe(vec![zigzag("A", 0.02, 0.01)]);
+        let mut spy = vec![400.0; 25];
+        spy.push(390.0);
+        u.insert(Symbol::from("SPY"), bars("SPY", &spy));
+        let book = decide_v(&s, &u, &[hold_at(&u, "A", 0.5)]);
+        assert_eq!(rows(&book), [("A", 0.0)]);
+        assert_eq!(
+            reason(&book, "A"),
+            "exit: risk-off, SPY below its 3-day average"
+        );
+    }
+
+    #[test]
+    fn a_planned_name_short_of_21_bars_adds_zero_to_every_step() {
+        // A zigzags (26 bars; the 20 returns on bars 6..=25 are ten +2% and ten −1%,
+        // so A alone gives HAND_G); B has the same shape but only its last 20 bars, which
+        // is enough to rank (6) and too few for rule V (21). Both enter at 50%. The
+        // book's returns are then 0.5 · A's: vol 11.9%, and a 6% target again gives
+        // g = HAND_G. Dropping B and renormalising A to 100% would give half that.
+        let b: Vec<Bar> = zigzag("B", 0.03, 0.02).split_off(6);
+        assert_eq!(b.len(), VOL_WINDOW);
+        let u = universe(vec![zigzag("A", 0.02, 0.01), b]);
+        let book = decide_v(&voltarget(2, 2, 6.0), &u, &[]);
+        let w: HashMap<&str, f64> = rows(&book).into_iter().collect();
+        assert_eq!(w.len(), 2);
+        for k in ["A", "B"] {
+            assert!((w[k] - 0.5 * HAND_G).abs() < 1e-9, "{k} {}", w[k]);
+        }
+        assert!(reason(&book, "A").ends_with("book 12% vs 6%, exposure to 50%"));
+    }
+
+    /// Population standard deviation × √252, written out independently of `book_vol`.
+    fn annualised(rets: &[f64]) -> f64 {
+        let n = rets.len() as f64;
+        let mean = rets.iter().sum::<f64>() / n;
+        (rets.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / n).sqrt() * 252f64.sqrt()
+    }
+
+    #[test]
+    fn exactly_21_closes_read_all_20_steps_and_20_closes_add_zero() {
+        // 21 closes c[0..=20] = zigzag bars 5..=25, m = 21. Steps 20..1 read the
+        // returns on local bars 1..=20 = zigzag bars 6..=25: ten +2% and ten −1%, the
+        // same 20 the full series gives, so g = HAND_G and nothing is skipped.
+        let a21: Vec<Bar> = zigzag("A", 0.02, 0.01).split_off(5);
+        assert_eq!(a21.len(), VOL_WINDOW + 1);
+        let book = decide_v(&voltarget(1, 1, 12.0), &universe(vec![a21]), &[]);
+        assert_eq!(syms(&book), ["A"]);
+        assert!((book[0].weight - HAND_G).abs() < 1e-9, "{}", book[0].weight);
+        assert!(reason(&book, "A").ends_with(" · vol target: book 24% vs 12%, exposure to 50%"));
+        // One close fewer (zigzag bars 6..=25): A adds 0 to every step, the book's
+        // returns are all 0, vol = 0, g = budget = 1 = S: left alone.
+        let a20: Vec<Bar> = zigzag("A", 0.02, 0.01).split_off(6);
+        assert_eq!(a20.len(), VOL_WINDOW);
+        let book = decide_v(&voltarget(1, 1, 12.0), &universe(vec![a20]), &[]);
+        assert_eq!(rows(&book), [("A", 1.0)]);
+        assert_eq!(reason(&book, "A"), "buy: mom(4,1) +2.0%, rank 1/1");
+    }
+
+    #[test]
+    fn the_vol_window_is_the_20_returns_ending_today() {
+        // Calm +0.2% (odd bars) / −0.1% (even bars) except +8% returns on chosen bars;
+        // bar 25 is today. The rule reads the returns on bars 6..=25. The momentum
+        // part (mom(4,1): bars 20 → 24) never sees a spike on bar 25 or before 20.
+        let series = |spikes: &[usize]| {
+            let mut closes = vec![100.0];
+            for i in 1..26 {
+                let r = if spikes.contains(&i) {
+                    0.08
+                } else if i % 2 == 1 {
+                    0.002
+                } else {
+                    -0.001
+                };
+                closes.push(closes[i - 1] * (1.0 + r));
+            }
+            universe(vec![bars("A", &closes)])
+        };
+        let s = voltarget(1, 1, 12.0);
+        let calm = "buy: mom(4,1) +0.2%, rank 1/1";
+        // No spike: ten +0.2% and ten −0.1%, vol 2.38% < 12%: g = 1 = S, left alone.
+        let book = decide_v(&s, &series(&[]), &[]);
+        assert_eq!(rows(&book), [("A", 1.0)]);
+        assert_eq!(reason(&book, "A"), calm);
+        // The spike 21 returns back (bar 5, step j = 21): just outside, still alone.
+        // (The old window, ending yesterday, read bars 5..=24 and would have cut.)
+        let book = decide_v(&s, &series(&[5]), &[]);
+        assert_eq!(rows(&book), [("A", 1.0)]);
+        assert_eq!(reason(&book, "A"), calm);
+        // The same spike on today's bar (j = 1): the 20 returns are +8%, nine +0.2%
+        // (odd bars 7..=23) and ten −0.1% (even bars 6..=24). Mean 0.0044, population
+        // deviation 0.017405, vol 27.63%, g = 0.12 / 0.27630 = 0.43431 < 0.85: cut.
+        let mut rets = vec![0.08];
+        rets.extend([0.002; 9]);
+        rets.extend([-0.001; 10]);
+        let vol = annualised(&rets);
+        assert!((vol - 0.276_298_534_198_066_3).abs() < 1e-12, "{vol}");
+        let book = decide_v(&s, &series(&[25]), &[]);
+        assert!(
+            (book[0].weight - 0.434_312_836_107_835_7).abs() < 1e-9,
+            "{}",
+            book[0].weight
+        );
+        assert_eq!(
+            reason(&book, "A"),
+            format!("{calm} · vol target: book 28% vs 12%, exposure to 43%")
+        );
+        // Spikes on bars 6 and 25, the two ends of the window: both are read. Two
+        // +8%, nine +0.2% (odd 7..=23), nine −0.1% (even 8..=24): vol 37.93%.
+        let mut rets = vec![0.08, 0.08];
+        rets.extend([0.002; 9]);
+        rets.extend([-0.001; 9]);
+        let vol = annualised(&rets);
+        assert!((vol - 0.379_280_331_680_934_95).abs() < 1e-12, "{vol}");
+        let book = decide_v(&s, &series(&[6, 25]), &[]);
+        assert!(
+            (book[0].weight - 0.12 / vol).abs() < 1e-9,
+            "{} vs {}",
+            book[0].weight,
+            0.12 / vol
+        );
+        assert_eq!(
+            reason(&book, "A"),
+            format!("{calm} · vol target: book 38% vs 12%, exposure to 32%")
+        );
+    }
+
+    // ---- rule V's top-up is capped at one slot -----------------------------------
+
+    /// The ±0.2%/−0.1% zigzag: vol 2.38%, so a 12% target gives g = budget.
+    fn calm(sym: &str) -> Vec<Bar> {
+        zigzag(sym, 0.002, 0.001)
+    }
+
+    #[test]
+    fn a_single_entry_at_one_slot_is_not_topped_up_to_the_whole_book() {
+        // top_n 3, one calm name enters at 1/3. g = 1, S = 1/3 < 0.85: top-up, slot
+        // = 1/3. min(1/3 · 3, max(1/3, 1/3)) = 1/3: unchanged, no suffix. (Before the
+        // cap it became 1/3 · g / S = 100% of the book.)
+        let u = universe(vec![calm("A")]);
+        let book = decide_v(&voltarget(3, 3, 12.0), &u, &[]);
+        assert_eq!(rows(&book), [("A", 1.0 / 3.0)]);
+        assert_eq!(reason(&book, "A"), "buy: mom(4,1) +0.2%, rank 1/1");
+    }
+
+    #[test]
+    fn a_name_below_one_slot_rises_to_one_slot_and_one_above_is_left_alone() {
+        let s = voltarget(3, 3, 12.0);
+        let u = universe(vec![calm("A")]);
+        let kept = "hold: mom(4,1) +0.2%, rank 1/1 (hold while <= 3)";
+        // Held at 0.10: g = 1, g / S = 10. min(0.10 · 10, max(0.10, 1/3)) = 1/3.
+        let book = decide_v(&s, &u, &[hold_at(&u, "A", 0.10)]);
+        assert!(
+            (book[0].weight - 1.0 / 3.0).abs() < 1e-15,
+            "{}",
+            book[0].weight
+        );
+        assert_eq!(
+            reason(&book, "A"),
+            format!("{kept} · vol target: book 2% vs 12%, topped up")
+        );
+        // Held at 0.50: g / S = 2. min(0.50 · 2, max(0.50, 1/3)) = 0.50: unchanged,
+        // so no suffix (the suffix goes only on a weight that moved).
+        let book = decide_v(&s, &u, &[hold_at(&u, "A", 0.50)]);
+        assert!((book[0].weight - 0.50).abs() < 1e-12, "{}", book[0].weight);
+        assert_eq!(reason(&book, "A"), kept);
+    }
+
+    #[test]
+    fn a_top_up_never_takes_the_book_past_g() {
+        // A and B zigzag ±2%/−1% alike, so the book does too: g = HAND_G = 0.50395.
+        // Both held at 0.20: S = 0.40 < 0.85 · g = 0.42836, top-up with slot 1/3.
+        // Each: min(0.20 · g / 0.40, max(0.20, 1/3)) = g / 2 = 0.25198; the slot cap
+        // does not bind, the proportional one does, and the book ends at g exactly.
+        let u = universe(vec![zigzag("A", 0.02, 0.01), zigzag("B", 0.02, 0.01)]);
+        let s = voltarget(3, 3, 12.0);
+        let book = decide_v(&s, &u, &[hold_at(&u, "A", 0.20), hold_at(&u, "B", 0.20)]);
+        let w: HashMap<&str, f64> = rows(&book).into_iter().collect();
+        for k in ["A", "B"] {
+            assert!((w[k] - HAND_G / 2.0).abs() < 1e-9, "{k} {}", w[k]);
+            assert!(reason(&book, k).ends_with(" · vol target: book 24% vs 12%, topped up"));
+        }
+        // And over a grid of starting weights below the band, calm (g = 1) or
+        // volatile (g = HAND_G): the sum never exceeds g, nothing falls, nothing rises
+        // past max(w, slot).
+        let mut topped = 0;
+        for (series, g) in [(calm as fn(&str) -> Vec<Bar>, 1.0), (volatile, HAND_G)] {
+            let u = universe(vec![series("A"), series("B")]);
+            for wa in [0.02, 0.10, 0.20, 1.0 / 3.0, 0.40] {
+                for wb in [0.01, 0.05, 0.15, 0.30] {
+                    if wa + wb >= (1.0 - VOL_BAND) * g {
+                        continue; // not a top-up
+                    }
+                    topped += 1;
+                    let book = decide_v(&s, &u, &[hold_at(&u, "A", wa), hold_at(&u, "B", wb)]);
+                    let w: HashMap<&str, f64> = rows(&book).into_iter().collect();
+                    assert!(w["A"] + w["B"] <= g + 1e-12, "{wa} {wb}: {w:?}");
+                    for (k, w0) in [("A", wa), ("B", wb)] {
+                        assert!(w[k] >= w0 - 1e-12, "{k} fell: {wa} {wb}");
+                        assert!(w[k] <= w0.max(1.0 / 3.0) + 1e-12, "{k} past a slot");
+                    }
+                }
+            }
+        }
+        assert!(topped > 20, "{topped}");
+    }
+
+    /// The ±2%/−1% zigzag: vol 23.81%, so a 12% target gives g = HAND_G · budget.
+    fn volatile(sym: &str) -> Vec<Bar> {
+        zigzag(sym, 0.02, 0.01)
+    }
+
+    /// `decide` at `V_TODAY` with a given `max_gross`, on any day index.
+    fn decide_gross(
+        s: &MomentumGuard,
+        u: &HashMap<Symbol, Vec<Bar>>,
+        day_index: usize,
+        held: &[(&str, f64)],
+        max_gross: f64,
+    ) -> Vec<Target> {
+        let bars = view(u);
+        let positions: HashMap<Symbol, f64> =
+            held.iter().map(|(s, q)| (Symbol::from(*s), *q)).collect();
+        s.targets(&StrategyContext {
+            ts: V_TODAY,
+            bars: &bars,
+            positions: &positions,
+            equity: 100_000.0,
+            day_index,
+            max_gross,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn rule_v_scales_to_the_max_gross_budget() {
+        // max_gross 0.6: the entry is 0.6, g = 0.6 · HAND_G = 0.302. With a budget of
+        // 1 instead, g would be 0.504 and the weight would land there.
+        let u = universe(vec![zigzag("A", 0.02, 0.01)]);
+        let book = decide_gross(&voltarget(1, 1, 12.0), &u, 0, &[], 0.6);
+        assert!(
+            (book[0].weight - 0.6 * HAND_G).abs() < 1e-9,
+            "{}",
+            book[0].weight
+        );
+        assert!(reason(&book, "A").ends_with("exposure to 30%"));
+        // The top-up's slot is budget / top_n too. top_n 3, max_gross 0.6, calm A
+        // held at 0.05: g = 0.6, S = 0.05 < 0.51, slot = 0.2.
+        // min(0.05 · 0.6 / 0.05, max(0.05, 0.2)) = 0.2 (a slot of 1/3 would give 1/3).
+        let u = universe(vec![calm("A")]);
+        let book = decide_gross(
+            &voltarget(3, 3, 12.0),
+            &u,
+            0,
+            &[hold_at(&u, "A", 0.05)],
+            0.6,
+        );
+        assert!((book[0].weight - 0.2).abs() < 1e-12, "{}", book[0].weight);
+        assert!(reason(&book, "A").ends_with(" · vol target: book 2% vs 12%, topped up"));
+    }
+
+    /// Rebalance every 10, signal check every 5, no stock signal: on day 5 a held
+    /// name is kept whatever its momentum, so rule V sees it.
+    fn v_checker(pct: f64) -> MomentumGuard {
+        MomentumGuard {
+            rebalance_days: 10,
+            risk_days: 5,
+            ..voltarget(1, 1, pct)
+        }
+    }
+
+    #[test]
+    fn a_flat_book_has_zero_vol_and_is_scaled_to_the_full_budget() {
+        // vol = 0 → g = budget = 1; held at 0.5, so S < 0.85: top-up. top_n 1, so
+        // slot = 1: min(0.5 · 1 / 0.5, max(0.5, 1)) = 1.
+        let u = universe(vec![bars("Z", &[100.0; 26])]);
+        let book = decide_gross(&v_checker(12.0), &u, 5, &[hold_at(&u, "Z", 0.5)], 1.0);
+        assert_eq!(rows(&book), [("Z", 1.0)]);
+        assert_eq!(
+            reason(&book, "Z"),
+            "hold: signal check · vol target: book 0% vs 12%, topped up"
+        );
+        // Same with max_gross 0.8: g = slot = 0.8, so to 80%.
+        let book = decide_gross(&v_checker(12.0), &u, 5, &[hold_at(&u, "Z", 0.5)], 0.8);
+        assert!((book[0].weight - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_non_finite_vol_leaves_the_book_alone() {
+        // A zero close in the window makes a return infinite and vol NaN: there is no
+        // number to scale by, so rule V does nothing (documented on `vol_target`).
+        let mut closes = vec![100.0; 26];
+        closes[12] = 0.0;
+        let u = universe(vec![bars("Z", &closes)]);
+        let book = decide_gross(&v_checker(12.0), &u, 5, &[hold_at(&u, "Z", 0.5)], 1.0);
+        assert!((book[0].weight - 0.5).abs() < 1e-12);
+        assert_eq!(reason(&book, "Z"), "hold: signal check");
     }
 
     // ---- through the engine -------------------------------------------------------
@@ -1345,6 +1932,29 @@ mod tests {
         assert!(saw_late, "the late listing was traded in some run");
     }
 
+    #[test]
+    fn rule_v_runs_through_the_engine_when_every_name_shows_exactly_21_bars() {
+        // lookback 20, skip 0, every signal off: lookback() = 21, so the engine cuts
+        // every context slice to 21 bars, exactly what rule V's 20 returns ending
+        // today read (step 20 reads c[0]). It must fire, not panic or skip names.
+        let u = synthetic(300);
+        let g = MomentumGuard {
+            lookback: 20,
+            skip: 0,
+            rebalance_days: 5,
+            vol_target_pct: 10.0,
+            ..strat(3, 5)
+        };
+        assert_eq!(g.lookback(), VOL_WINDOW + 1);
+        let run = run_portfolio(&u, &g, &cfg(None), Window::Days(200), None);
+        assert_eq!(run.days.len(), 200);
+        assert!(run
+            .days
+            .iter()
+            .flat_map(|d| &d.fills)
+            .any(|f| f.reason.contains(" · vol target: book ")));
+    }
+
     /// Delegates to the real strategy and records any bar it is shown after `ctx.ts`.
     struct Watch {
         inner: MomentumGuard,
@@ -1413,5 +2023,116 @@ mod tests {
             let marked: f64 = d.positions.iter().map(|p| p.qty * p.price).sum();
             assert!((d.equity - d.cash - marked).abs() < 1e-6 * d.equity);
         }
+    }
+
+    // ---- sleeves --------------------------------------------------------------------
+
+    #[test]
+    fn build_refuses_sleeves_that_do_not_divide_rebalance_days() {
+        let p = |kv: &[(&str, f64)]| -> HashMap<String, f64> {
+            kv.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        let e = build(ID, &p(&[("rebalance_days", 20.0), ("sleeves", 3.0)]))
+            .err()
+            .unwrap();
+        assert!(e.contains("sleeves must divide rebalance_days"), "{e}");
+        assert!(e.contains("got sleeves 3, rebalance_days 20"), "{e}");
+        assert!(build(ID, &p(&[("rebalance_days", 20.0), ("sleeves", 4.0)])).is_ok());
+        assert!(build(ID, &p(&[("sleeves", 9.0)])).is_err(), "range 1..=8");
+        assert!(build(ID, &p(&[("sleeves", 1.5)])).is_err(), "whole number");
+        assert!(
+            build(ID, &p(&[("vol_target_pct", 12.5)])).is_ok(),
+            "fractional"
+        );
+        assert!(build(ID, &p(&[("vol_target_pct", 201.0)])).is_err());
+    }
+
+    #[test]
+    fn sleeves_are_the_sum_of_staggered_single_runs() {
+        use crate::domain::portfolio::FillRecord;
+        use crate::engine::portfolio::run_portfolio_sleeves;
+        let u = synthetic(420);
+        let base = MomentumGuard {
+            lookback: 20,
+            skip: 2,
+            rebalance_days: 20,
+            risk_days: 5,
+            trend_sma: 20,
+            regime_sma: 50,
+            min_dollar_volume_m: 20.0,
+            // Below the synthetic book's own vol (each name ≈ 18% a year, a 3-name
+            // book ≈ 11%), so rule V scales down. At 25% g was 1 and only the old
+            // uncapped top-up ever fired.
+            vol_target_pct: 8.0,
+            sleeves: 4,
+            ..strat(3, 5)
+        };
+        let k = 4;
+        let sleeves: Vec<MomentumGuard> = (0..k)
+            .map(|i| MomentumGuard {
+                offset: i * base.rebalance_days / k,
+                ..base.clone()
+            })
+            .collect();
+        assert_eq!(
+            sleeves.iter().map(|s| s.offset).collect::<Vec<_>>(),
+            [0, 5, 10, 15]
+        );
+        let refs: Vec<&dyn PortfolioStrategy> = sleeves
+            .iter()
+            .map(|s| s as &dyn PortfolioStrategy)
+            .collect();
+        let merged = run_portfolio_sleeves(&u, &refs, &cfg(None), Window::Days(300), None);
+        let quarter = PortfolioConfig {
+            starting_cash: 25_000.0,
+            ..cfg(None)
+        };
+        let singles: Vec<_> = sleeves
+            .iter()
+            .map(|s| run_portfolio(&u, s, &quarter, Window::Days(300), None))
+            .collect();
+
+        assert_eq!(merged.days.len(), 300);
+        for (d, day) in merged.days.iter().enumerate() {
+            let sum: f64 = singles.iter().map(|r| r.days[d].equity).sum();
+            assert!((day.equity - sum).abs() < 1e-9 * sum, "day {d}");
+            // Exactly the union of the sleeves' fills, in sleeve order.
+            let union: Vec<FillRecord> = singles
+                .iter()
+                .enumerate()
+                .flat_map(|(i, r)| {
+                    r.days[d].fills.iter().map(move |f| FillRecord {
+                        reason: format!("S{}: {}", i + 1, f.reason),
+                        ..f.clone()
+                    })
+                })
+                .collect();
+            assert_eq!(day.fills, union, "day {d}");
+            let marked: f64 = day.positions.iter().map(|p| p.qty * p.price).sum();
+            assert!((day.equity - day.cash - marked).abs() < 1e-6 * day.equity);
+        }
+        for r in &singles {
+            assert!(
+                r.days.iter().all(|d| d.positions.len() <= 3),
+                "top_n per sleeve"
+            );
+        }
+        let fills: u32 = singles.iter().map(|r| r.metrics.fills).sum();
+        assert_eq!(merged.metrics.fills, fills);
+        assert!(fills > 40, "the sleeves traded ({fills})");
+        let reasons = || merged.days.iter().flat_map(|d| &d.fills).map(|f| &f.reason);
+        for i in 1..=4 {
+            let tag = format!("S{i}: ");
+            assert!(reasons().any(|r| r.starts_with(&tag)), "{tag}");
+        }
+        assert!(
+            reasons().any(|r| r.contains(" · vol target: book ")),
+            "rule V fired somewhere"
+        );
+        let curve: Vec<f64> = merged.days.iter().map(|d| d.equity).collect();
+        assert_eq!(
+            merged.metrics.max_drawdown,
+            crate::engine::metrics::max_drawdown(&curve)
+        );
     }
 }

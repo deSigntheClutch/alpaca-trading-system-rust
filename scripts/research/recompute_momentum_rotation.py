@@ -6,12 +6,14 @@ What it is for
     The Rust backtester writes a run file (config, per-day equity/cash/positions/fills,
     metrics). This script re-simulates the same run from the raw daily bars, using only
     the written rules (engine rules E1-E7; momentum_rotation rules S1-S6; momentum_guard
-    rules G1-G10), and compares every fill and every day's equity and cash against the
-    engine's output. config.strategy picks the strategy; the engine part is shared.
+    rules G1-G10, V and the sleeves rule), and compares every fill and every day's equity
+    and cash against the engine's output. config.strategy picks the strategy; the engine
+    part is shared.
 
 momentum_guard (G1-G10), as implemented in MomentumGuard below
     G1  need = 253 if blend == 1 else lookback + skip + 1; the strategy sees each
-        symbol's last max(need, trend_sma, regime_sma, 20) bars with ts <= today.
+        symbol's last max(need, trend_sma, regime_sma, 20, 21) bars with ts <= today
+        (21 is for rule V; it changes nothing when V is off).
     G2  k = day_index - offset; k < 0 nothing. k % rebalance_days == 0: rebalance day.
         Else risk_days > 0 and k % risk_days == 0: signal-check day. equity <= 0: nothing.
     G3  eligible: last bar is today, >= need bars, window = last need bars spans
@@ -33,9 +35,38 @@ momentum_guard (G1-G10), as implemented in MomentumGuard below
         <= hold_rank, that are not held, strength > 0 and uptrend.
     G10 weights as in momentum_rotation (kept keep current weight, scaled to budget;
         entries min(budget / top_n, free / entries)).
+    V   volatility target (params.vol_target_pct; missing key = 0 = off). Revised:
+        the 20 returns end with today's, and scaling up is capped at one slot per name.
+        V1 On either kind of decision day, risk-on only, after G7-G10: planned =
+           targets with weight > 0, S = their sum; nothing when off or S <= 0.
+        V2 m_i = number of seen closes of planned symbol i (c_i[m_i - 1] = today).
+           For j = 20 down to 1, book return =
+           sum over planned of (w_i / S) * (c_i[m_i - j] / c_i[m_i - j - 1] - 1);
+           j = 1 is today's return, j = 20 reaches c_i[m_i - 21], so 21 closes. A
+           planned symbol with < 21 seen closes adds 0 to every step. Aligned by
+           position in each symbol's own bars, not by date.
+        V3 vol = population stdev of the 20 returns * sqrt(252).
+        V4 budget = min(1, max_gross); g = budget * min(1, (vol_target_pct / 100) / vol)
+           when vol > 0, else budget. Non-finite vol: book unchanged.
+        V5 S > 1.15 g: every planned weight * g / S.
+        V6 S < 0.85 g: slot = budget / top_n; each planned w -> min(w * g / S,
+           max(w, slot)). A name below a slot rises to at most a slot, one at or
+           above a slot stays, the rest stays cash.
+        V7 Otherwise unchanged. Exits (weight 0) are never touched.
+        Run with --self-test to check V against hand-computed cases.
+    Sleeves (params.sleeves; missing key = 1 = one book). K > 1: K independent books,
+        each starting_cash / K, same config, book i (0-based) with offset
+        (offset + i * rebalance_days // K) % rebalance_days. Merged day = sum of the
+        books' equity and cash; fills concatenated in book order, reason prefixed
+        "S<i+1>: ". Fills are matched per (date, book, symbol, side), the engine's book
+        read from that prefix. max_trades_per_week (None = no cap) is per book, so the
+        E7 "cap must not bind" check counts fills per (ISO week, book).
     For guard runs the script also prints how often each branch fired in its own
     simulation (risk-off days, exits by reason, refills at a signal check, scaled
-    kept weights, entries capped by free cash).
+    kept weights, entries capped by free cash, rule V scaled down / topped up (names
+    raised / left) / inside the band / non-finite vol, days with a symbol held in two
+    or more books). With sleeves the strategy
+    counters are summed over books, so a "day" there is a book-day.
 
 Independence
     It deliberately shares no code with the Rust engine and was written without reading
@@ -49,7 +80,8 @@ No look-ahead
 
 Usage
     python3 -I recompute_momentum_rotation.py --bars DIR --run RUN.json
-Exit code 0 on a full match, 1 otherwise.
+    python3 -I recompute_momentum_rotation.py --self-test
+Exit code 0 on a full match (or all self-tests passing), 1 otherwise.
 """
 
 import argparse
@@ -58,6 +90,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import sys
 from collections import Counter
 
@@ -249,9 +282,11 @@ class MomentumGuard:
         self.trend_sma = int(params["trend_sma"])
         self.regime_sma = int(params["regime_sma"])
         self.min_dollar_volume_m = float(params["min_dollar_volume_m"])
-        # G1
+        # Rule V; runs made before the key existed have it off.
+        self.vol_target_pct = float(params.get("vol_target_pct", 0))
+        # G1 (21 added by rule V: twenty returns need twenty-one closes)
         self.need = 253 if self.blend == 1 else self.lookback + self.skip + 1
-        self.history_len = max(self.need, self.trend_sma, self.regime_sma, 20)
+        self.history_len = max(self.need, self.trend_sma, self.regime_sma, 20, 21)
         # Branch counters, filled by targets(); printed by main().
         self.stats = Counter()
 
@@ -416,7 +451,61 @@ class MomentumGuard:
             self.stats[f"{kind} entries"] += len(entries)
             for sym in entries:
                 targets[sym] = weight
+
+        self.vol_target(seen, targets, budget)
         return targets
+
+    VOL_DAYS = 20
+    VOL_BAND = 0.15
+
+    def book_vol(self, seen, planned, total):
+        """Rule V2-V3: annualised population stdev of the planned book's last 20 daily
+        returns, today's return included (step j = 1). May be non-finite."""
+        returns = []
+        for j in range(self.VOL_DAYS, 0, -1):
+            r = 0.0
+            for sym, w in planned.items():
+                closes = [b["close"] for b in seen[sym]]
+                m = len(closes)  # closes[m - 1] is today's close
+                if m < self.VOL_DAYS + 1:
+                    if j == self.VOL_DAYS:
+                        self.stats["vol target: planned symbol with < 21 bars"] += 1
+                    continue
+                prev, cur = closes[m - j - 1], closes[m - j]
+                # Python raises on x / 0; IEEE division gives inf / nan, which V4 catches.
+                ratio = cur / prev if prev != 0 else (math.nan if cur == 0 else math.copysign(math.inf, cur))
+                r += (w / total) * (ratio - 1)
+            returns.append(r)
+        mean = sum(returns) / len(returns)
+        return math.sqrt(sum((x - mean) ** 2 for x in returns) / len(returns)) * math.sqrt(252)
+
+    def vol_target(self, seen, targets, budget):
+        """Rule V, in place on `targets`. Called only on risk-on decision days."""
+        planned = {s: w for s, w in targets.items() if w > 0}
+        total = sum(planned.values())
+        if self.vol_target_pct == 0 or total <= 0:  # V1
+            return
+        vol = self.book_vol(seen, planned, total)
+        if not math.isfinite(vol):  # V4
+            self.stats["vol target: non-finite vol"] += 1
+            return
+        g = budget * min(1.0, (self.vol_target_pct / 100) / vol) if vol > 0 else budget
+        if total > (1 + self.VOL_BAND) * g:  # V5
+            self.stats["vol target: scaled down"] += 1
+            for sym, w in planned.items():
+                targets[sym] = w * g / total
+        elif total < (1 - self.VOL_BAND) * g:  # V6: up to one slot per name, rest stays cash
+            self.stats["vol target: topped up"] += 1
+            slot = budget / self.top_n
+            for sym, w in planned.items():
+                new_w = min(w * g / total, max(w, slot))
+                if new_w != w:
+                    targets[sym] = new_w
+                    self.stats["vol target: names raised by top-up"] += 1
+                else:
+                    self.stats["vol target: names left by top-up"] += 1
+        else:  # V7
+            self.stats["vol target: inside band"] += 1
 
 
 STRATEGIES = {"momentum_rotation": MomentumRotation, "momentum_guard": MomentumGuard}
@@ -425,12 +514,60 @@ STRATEGIES = {"momentum_rotation": MomentumRotation, "momentum_guard": MomentumG
 # ---------------------------------------------------------------- engine (E1-E7)
 
 def simulate(cfg, bars_dir):
+    """Rule S: split into `sleeves` independent books and merge them; 1 = one book."""
     if cfg["strategy"] not in STRATEGIES:
         raise SystemExit(f"unsupported strategy {cfg['strategy']}")
     if cfg.get("allow_short"):
         raise SystemExit("allow_short=true is not covered by these rules")
 
-    strategy = STRATEGIES[cfg["strategy"]](cfg["params"])
+    params = cfg["params"]
+    sleeves = int(params.get("sleeves", 1)) if cfg["strategy"] == "momentum_guard" else 1
+    bars_cache = {}
+    if sleeves <= 1:
+        days, non_participants, stats = simulate_book(cfg, bars_dir, params, cfg["starting_cash"], bars_cache)
+        for d in days:
+            for f in d["fills"]:
+                f["book"] = 1
+        return days, non_participants, stats
+
+    rebalance_days = int(params["rebalance_days"])
+    offset = int(params["offset"])
+    books = []
+    stats = Counter()
+    for i in range(sleeves):
+        p = dict(params)
+        p["offset"] = (offset + i * rebalance_days // sleeves) % rebalance_days
+        days, non_participants, book_stats = simulate_book(
+            cfg, bars_dir, p, cfg["starting_cash"] / sleeves, bars_cache)
+        books.append(days)
+        stats.update(book_stats)
+        stats[f"book S{i + 1} offset"] = p["offset"]
+
+    merged = []
+    for day_idx, first in enumerate(books[0]):
+        fills = []
+        holders = Counter()
+        for b, days in enumerate(books, 1):
+            d = days[day_idx]
+            assert d["ts"] == first["ts"]
+            for f in d["fills"]:
+                fills.append(dict(f, reason=f"S{b}: {f['reason']}", book=b))
+            holders.update(s for s, q in d["positions"].items() if q > 0)
+        shared = sorted(s for s, n in holders.items() if n > 1)
+        if shared:
+            stats["days with a symbol held in two or more books"] += 1
+        merged.append({
+            "ts": first["ts"],
+            "equity": sum(days[day_idx]["equity"] for days in books),
+            "cash": sum(days[day_idx]["cash"] for days in books),
+            "fills": fills,
+        })
+    return merged, non_participants, stats
+
+
+def simulate_book(cfg, bars_dir, params, starting_cash, bars_cache):
+    """One book (E1-E7) with its own cash and positions."""
+    strategy = STRATEGIES[cfg["strategy"]](params)
     slip = cfg["slippage_bps"] / 1e4
     fee_rate = cfg["fee_bps"] / 1e4
     min_trade_pct = cfg["min_trade_pct"]
@@ -441,7 +578,9 @@ def simulate(cfg, bars_dir):
     # E1: universe, calendar, decision days, participation.
     universe = {}
     for sym in cfg["symbols"]:
-        sb = load_bars(bars_dir, sym)
+        if sym not in bars_cache:
+            bars_cache[sym] = load_bars(bars_dir, sym)
+        sb = bars_cache[sym]
         if sb is not None and sb.bars:
             universe[sym] = sb
     calendar = sorted({ts for sb in universe.values() for ts in sb.ts})
@@ -451,7 +590,7 @@ def simulate(cfg, bars_dir):
     participants = {s: sb for s, sb in universe.items() if any(ts in decision_set for ts in sb.ts)}
     non_participants = sorted(set(universe) - set(participants))
 
-    cash = float(cfg["starting_cash"])
+    cash = float(starting_cash)
     positions = {}       # symbol -> qty
     last_close = {}      # symbol -> last known close
     pending = []         # list of (symbol, signed_qty, is_full_exit, decided_ts)
@@ -541,7 +680,19 @@ def simulate(cfg, bars_dir):
 
 # ---------------------------------------------------------------- comparison
 
-def compare(engine_days, my_days, max_trades_per_week):
+def fill_book(fill, sleeves):
+    """Rule S: which book a fill belongs to. Mine carry `book`; the engine's carry an
+    "S<k>: " reason prefix when sleeves > 1. A sleeve run fill without one is book 0,
+    so it can never pair with one of mine."""
+    if "book" in fill:
+        return fill["book"]
+    if sleeves <= 1:
+        return 1
+    m = re.match(r"S(\d+): ", fill.get("reason") or "")
+    return int(m.group(1)) if m else 0
+
+
+def compare(engine_days, my_days, max_trades_per_week, sleeves=1):
     mismatches = []
 
     engine_ts = [d["ts"] for d in engine_days]
@@ -551,12 +702,13 @@ def compare(engine_days, my_days, max_trades_per_week):
                            "first_diff": next((f"{utc_date(a)} vs {utc_date(b)}"
                                                for a, b in zip(engine_ts, my_ts) if a != b), None)})
 
-    # fills: keyed by (session date, symbol, side), in order of appearance.
+    # fills: keyed by (session date, book, symbol, side), in order of appearance.
     def keyed(days):
         out = {}
         for d in days:
             for f in d["fills"]:
-                out.setdefault((str(utc_date(d["ts"])), f["symbol"], f["side"]), []).append(f)
+                key = (str(utc_date(d["ts"])), fill_book(f, sleeves), f["symbol"], f["side"])
+                out.setdefault(key, []).append(f)
         return out
 
     eng_fills = keyed(engine_days)
@@ -569,14 +721,15 @@ def compare(engine_days, my_days, max_trades_per_week):
             m = m_list[i] if i < len(m_list) else None
             if e is None or m is None:
                 mismatches.append({"kind": "fill missing in " + ("engine" if e is None else "mine"),
-                                   "date": key[0], "symbol": key[1], "side": key[2],
+                                   "date": key[0], "book": key[1], "symbol": key[2], "side": key[3],
                                    "engine": e, "mine": m})
                 continue
             qerr = rel_err(e["qty"], m["qty"])
             perr = rel_err(e["price"], m["price"])
             if qerr > QTY_REL_TOL or perr > PRICE_REL_TOL:
-                mismatches.append({"kind": "fill qty/price", "date": key[0], "symbol": key[1],
-                                   "side": key[2], "engine_qty": e["qty"], "my_qty": m["qty"],
+                mismatches.append({"kind": "fill qty/price", "date": key[0], "book": key[1],
+                                   "symbol": key[2], "side": key[3],
+                                   "engine_qty": e["qty"], "my_qty": m["qty"],
                                    "qty_rel_err": qerr, "engine_price": e["price"],
                                    "my_price": m["price"], "price_rel_err": perr})
 
@@ -598,17 +751,21 @@ def compare(engine_days, my_days, max_trades_per_week):
                                "engine_equity": e["equity"], "my_equity": m["equity"],
                                "engine_cash": e["cash"], "my_cash": m["cash"]})
 
-    # E7: weekly cap must not bind.
+    # E7: weekly cap must not bind. Rule S: the cap is per book, so count per book.
     def busiest(days):
         weeks = Counter()
         for d in days:
-            weeks[iso_week(d["ts"])] += len(d["fills"])
-        return weeks.most_common(1)[0] if weeks else ("-", 0)
+            for f in d["fills"]:
+                weeks[(iso_week(d["ts"]), fill_book(f, sleeves))] += 1
+        if not weeks:
+            return ("-", 0)
+        (week, book), n = weeks.most_common(1)[0]
+        return (week if sleeves <= 1 else f"{week} book S{book}", n)
 
     eng_busy = busiest(engine_days)
     my_busy = busiest(my_days)
     for who, (week, n) in (("engine", eng_busy), ("mine", my_busy)):
-        if n > max_trades_per_week:
+        if max_trades_per_week is not None and n > max_trades_per_week:
             mismatches.append({"kind": "weekly cap binds (not modelled)", "who": who,
                                "week": week, "fills": n, "cap": max_trades_per_week})
 
@@ -617,11 +774,107 @@ def compare(engine_days, my_days, max_trades_per_week):
     return mismatches, fill_mismatches, max_equity_err, max_cash_err, eng_busy, my_busy
 
 
+def self_test():
+    """Rule V on hand-built closes, against hand-computed numbers. No bars, no run file."""
+    def guard(top_n, vol_target_pct):
+        return MomentumGuard({
+            "blend": 0, "lookback": 5, "skip": 0, "top_n": top_n, "hold_rank": top_n,
+            "rebalance_days": 1, "offset": 0, "risk_days": 0, "trend_sma": 0,
+            "regime_sma": 0, "min_dollar_volume_m": 0, "vol_target_pct": vol_target_pct})
+
+    def bars(closes):
+        return [{"close": c} for c in closes]
+
+    def close(a, b, tol=1e-12):
+        return abs(a - b) <= tol * max(1.0, abs(a), abs(b))
+
+    flat21 = [100.0] * 21
+    up_today = [100.0] * 20 + [110.0]  # only move: today's +10%
+    # Returns are 19 zeros and 0.1: mean 0.005, population var
+    # (19 * 0.005^2 + 0.095^2) / 20 = 0.000475, vol = sqrt(0.000475 * 252) = sqrt(0.1197).
+    vol_up = math.sqrt(0.1197)
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append(ok)
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"   {detail}" if detail else ""))
+
+    def run_v(top_n, pct, seen_closes, targets, budget=1.0):
+        g = guard(top_n, pct)
+        t = dict(targets)
+        g.vol_target({s: bars(c) for s, c in seen_closes.items()}, t, budget)
+        return t, g
+
+    print("rule V self-test")
+    g = guard(4, 10)
+    v_flat = g.book_vol({"A": bars(flat21)}, {"A": 1.0}, 1.0)
+    v_up = g.book_vol({"A": bars(up_today)}, {"A": 1.0}, 1.0)
+    check("a move on today's bar changes vol (flat 0 -> sqrt(0.1197))",
+          v_flat == 0.0 and close(v_up, vol_up), f"flat {v_flat}, up today {v_up!r}")
+
+    v_20 = g.book_vol({"A": bars(up_today[1:])}, {"A": 1.0}, 1.0)
+    check("exactly 21 closes are enough; 20 closes add 0", close(v_up, vol_up) and v_20 == 0.0,
+          f"21 closes {v_up!r}, 20 closes {v_20}")
+
+    v_22 = g.book_vol({"A": bars([50.0] + up_today)}, {"A": 1.0}, 1.0)
+    check("window is the last 20 returns (a jump at c[m-22] is outside it)", close(v_22, vol_up), f"{v_22!r}")
+
+    v_half = g.book_vol({"A": bars(up_today[1:]), "B": bars(up_today)}, {"A": 0.5, "B": 0.5}, 1.0)
+    check("a short symbol adds 0 but keeps its weight in S (vol halves)", close(v_half, vol_up / 2),
+          f"{v_half!r} vs {vol_up / 2!r}")
+
+    # Scale down: g = 0.1 / sqrt(0.1197) = 0.28904; S = 0.5 > 1.15 g -> A = 0.5 * g / 0.5 = g.
+    g_down = 0.1 / vol_up
+    t, _ = run_v(2, 10, {"A": up_today}, {"A": 0.5, "X": 0.0})
+    check("scale down: A -> g, exit X untouched", close(t["A"], g_down) and t["X"] == 0.0,
+          f"A {t['A']!r} vs g {g_down!r}, X {t['X']}")
+
+    # Top-up, vol 0.346 under a 50% target -> g = budget = 1; slot = 1 / 4.
+    t, _ = run_v(4, 50, {"A": up_today}, {"A": 0.25})
+    check("top-up: one name at one slot stays one slot (old rule made it 1.0)", t["A"] == 0.25, f"A {t['A']}")
+    t, _ = run_v(4, 50, {"A": up_today, "B": up_today}, {"A": 0.1, "B": 0.3})
+    check("top-up: A 0.1 -> slot 0.25 (cap binds), B 0.3 >= slot stays",
+          close(t["A"], 0.25) and t["B"] == 0.3, f"A {t['A']!r}, B {t['B']}")
+    t, _ = run_v(4, 50, {"A": up_today, "B": up_today}, {"A": 0.05, "B": 0.6})
+    check("top-up: A 0.05 -> 0.05 / 0.65 below slot, B 0.6 stays",
+          close(t["A"], 0.05 / 0.65) and t["B"] == 0.6, f"A {t['A']!r}, B {t['B']}")
+
+    # Vol-limited g = 0.2 / sqrt(0.1197) = 0.57807; slot = 1/3; S = 0.3 < 0.85 g.
+    # A -> min(0.1 g / 0.3, 1/3) = g / 3; B -> min(0.2 g / 0.3, 1/3) = 1/3; sum 0.526 <= g.
+    g_up = 0.2 / vol_up
+    t, _ = run_v(3, 20, {"A": up_today, "B": up_today}, {"A": 0.1, "B": 0.2})
+    total = t["A"] + t["B"]
+    check("top-up: sum after top-up not above g",
+          close(t["A"], g_up / 3) and close(t["B"], 1 / 3) and total <= g_up + 1e-12,
+          f"A {t['A']!r}, B {t['B']!r}, sum {total!r}, g {g_up!r}")
+
+    # Dead band, vol 0 -> g = 1: S = 0.9, and the two edges 0.85 and 1.15 are inside.
+    for w in ({"A": 0.45, "B": 0.45}, {"A": 0.85}, {"A": 1.15}):
+        t, st = run_v(4, 10, {s: flat21 for s in w}, w)
+        check(f"dead band: S = {sum(w.values())} unchanged", t == w and st.stats["vol target: inside band"] == 1, f"{t}")
+
+    t, _ = run_v(4, 0, {"A": up_today}, {"A": 0.25})
+    check("off (vol_target_pct = 0): unchanged", t == {"A": 0.25}, f"{t}")
+    t, st = run_v(4, 10, {"A": [100.0] * 19 + [0.0, 100.0]}, {"A": 0.25})
+    check("non-finite vol (a zero close): unchanged",
+          t == {"A": 0.25} and st.stats["vol target: non-finite vol"] == 1, f"{t}")
+
+    ok = all(results)
+    print(f"self-test {sum(results)}/{len(results)} passed")
+    print("RESULT", "PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--bars", required=True, help="directory of <SYMBOL>.jsonl daily bars")
-    ap.add_argument("--run", required=True, help="engine run JSON")
+    ap.add_argument("--bars", help="directory of <SYMBOL>.jsonl daily bars")
+    ap.add_argument("--run", help="engine run JSON")
+    ap.add_argument("--self-test", action="store_true", help="check rule V on hand-built inputs and exit")
     args = ap.parse_args()
+    if args.self_test:
+        self_test()
+    if not args.bars or not args.run:
+        ap.error("--bars and --run are required (unless --self-test)")
 
     with open(args.run) as fh:
         run = json.load(fh)
@@ -631,8 +884,9 @@ def main():
 
     my_days, non_participants, branch_stats = simulate(cfg, args.bars)
 
+    sleeves = int(cfg["params"].get("sleeves", 1)) if cfg["strategy"] == "momentum_guard" else 1
     mismatches, fill_mm, max_eq_err, max_cash_err, eng_busy, my_busy = compare(
-        engine_days, my_days, cfg["max_trades_per_week"])
+        engine_days, my_days, cfg.get("max_trades_per_week"), sleeves)
 
     n_eng = sum(len(d["fills"]) for d in engine_days)
     n_mine = sum(len(d["fills"]) for d in my_days)

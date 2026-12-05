@@ -50,7 +50,7 @@ export function HowItDecides({ spec, cfg }: Props) {
         </li>
         {cfg.max_trades_per_week != null && (
           <li>
-            每个自然周（周一到周日）最多成交 {cfg.max_trades_per_week} 笔，一笔成交算一次操作；超出的单子被丢弃：先保证平仓，再按策略给的顺序。
+            每个自然周（周一到周日）最多成交 {cfg.max_trades_per_week} 笔，一笔成交算一次操作；超出的单子被丢弃：先保证平仓，再按策略给的顺序。本金分成几份时，这个上限对每一份单独计算。
           </li>
         )}
         <li>最后一天收盘决定的单子不成交（没有下一个开盘），在 notes 里注明。</li>

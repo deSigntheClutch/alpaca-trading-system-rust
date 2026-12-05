@@ -374,6 +374,7 @@ function metrics(
     worst_month: Math.min(...monthly.map((m) => m.ret)),
     months_hitting_target: monthly.filter((m) => m.ret >= target).length,
     max_trades_in_week: Math.max(0, ...perWeek.values()),
+    fills: days.reduce((a, d) => a + d.fills.length, 0),
   }
 }
 

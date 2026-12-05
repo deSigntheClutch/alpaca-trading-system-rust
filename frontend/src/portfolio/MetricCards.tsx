@@ -25,9 +25,11 @@ type Props = {
   benchmark: string | null
   /** The run's weekly fill cap, `null` when there was none. */
   maxTradesPerWeek: number | null
+  /** How many staggered sleeves the book is split into; the cap applies inside each one. */
+  sleeves: number
 }
 
-export function MetricCards({ metrics: m, target, benchmark, maxTradesPerWeek }: Props) {
+export function MetricCards({ metrics: m, target, benchmark, maxTradesPerWeek, sleeves }: Props) {
   const vsBench = m.benchmark_return != null ? m.total_return - m.benchmark_return : null
   // Run files older than the field load without it; 0 there means "not measured".
   const busiest = m.max_trades_in_week ?? 0
@@ -82,7 +84,7 @@ export function MetricCards({ metrics: m, target, benchmark, maxTradesPerWeek }:
         label="Busiest week"
         value={busiest > 0 ? `${busiest} fills` : 'n/a'}
         tone="flat"
-        note={maxTradesPerWeek != null ? `cap ${maxTradesPerWeek} per week` : 'no cap'}
+        note={maxTradesPerWeek == null ? 'no cap' : sleeves > 1 ? `whole account · cap ${maxTradesPerWeek} per week inside each of ${sleeves} sleeves` : `cap ${maxTradesPerWeek} per week`}
       />
     </div>
   )

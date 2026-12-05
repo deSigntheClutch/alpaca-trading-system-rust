@@ -247,6 +247,10 @@ pub struct PortfolioMetrics {
     /// weekly trade cap against. 0 when read from a run file older than the field.
     #[serde(default)]
     pub max_trades_in_week: u32,
+    /// Fills in the whole run (every sleeve's, for a sleeved run). 0 when read from a
+    /// run file older than the field.
+    #[serde(default)]
+    pub fills: u32,
 }
 
 /// `GET /api/portfolio/runs/{id}` and the file in `data/portfolio/`.
