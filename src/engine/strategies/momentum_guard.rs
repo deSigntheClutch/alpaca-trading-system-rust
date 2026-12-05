@@ -77,7 +77,7 @@ pub fn spec() -> StrategySpec {
             "调仓日：每隔 rebalance_days 个交易日的收盘（offset 是从第几天开始数）。信号检查日：每隔 risk_days 个交易日的收盘，0 表示只在调仓日检查。决定的单子第二天开盘成交。".into(),
             "大盘信号：regime_sma > 0 时，SPY 收盘价低于它自己最近 regime_sma 天的均线，就全部卖出拿现金，不开新仓。".into(),
             "个股信号：trend_sma > 0 时，一只票的收盘价低于它自己最近 trend_sma 天的均线，持有的就卖，没持有的不买。".into(),
-            "波动目标：vol_target_pct > 0 时，每个决定日按计划中的持仓比例回算这个组合最近 20 个交易日的年化波动。高于目标，就把所有仓位按比例缩到「目标 ÷ 实际波动」，其余拿现金；波动回落再把仓位补回来，但每只票最多补到一份（净值的 1/top_n）。偏离不到 15% 时不动。这是第三个、也是最快的下跌信号：这类票在大跌之前，波动通常已经先放大了。".into(),
+            "波动目标：vol_target_pct > 0 时，每个决定日按计划中的持仓比例回算这个组合最近 20 个交易日的年化波动。高于目标，就把所有仓位按比例缩到「目标 ÷ 实际波动」，其余拿现金；波动回落再把仓位补回来，但每只票最多补到一份（净值的 1/top_n）。偏离不到 15% 时不动。它是按波动调仓位，不是预判大跌：实测通常在下跌开始 4 到 6 个交易日之后才减仓，从平静中突然开始的下跌它来不及反应。".into(),
             "排名：blend = 1 时，过去 63、126、252 个交易日三段涨幅各自排名，取平均名次；blend = 0 时，跳过最近 skip 天，按之前 lookback 天的涨幅排名。能参与排名的条件：今天有行情、有足够长的连续日线、最近 20 天日均成交额 ≥ min_dollar_volume_m 百万美元、窗口里没有单日涨超 100% 或跌超 50% 的异常日。".into(),
             "调仓日还会卖出：排名掉出前 hold_rank 名的、涨幅不为正的、不再合格的。信号检查日不因为排名换仓。".into(),
             "有空位时，在排名前 hold_rank 名里从前到后买入还没持有、涨幅为正、通过个股信号的票，直到持仓数达到 top_n；找不到合适的就空着拿现金。每个新仓位 = 净值的 1/top_n；现金不够就把可用现金平分。继续持有的仓位不动。".into(),
@@ -86,19 +86,21 @@ pub fn spec() -> StrategySpec {
         ],
         reason_help: "buy 后面是买入时的排名和涨幅；hold 表示继续持有；exit 后面是卖出原因：risk-off 是大盘信号，below its N-day average 是个股信号，其余是排名、涨幅或数据检查。带 signal check 的是信号检查日做的决定。".into(),
         params: vec![
-            param("blend", "Blend 3/6/12-month ranks", 1.0, (0.0, 1.0), true, "1 = mean of the ranks on 63, 126 and 252 sessions (lookback and skip unused). 0 = one lookback that skips the last skip sessions."),
-            param("lookback", "Lookback (sessions)", 126.0, (20.0, 504.0), true, "Only when blend = 0. 126 ≈ six months."),
+            // Defaults are the book chosen in docs/research/momentum-guard.md (round 2), so
+            // picking this strategy on the page and pressing Run shows the documented book.
+            param("blend", "Blend 3/6/12-month ranks", 0.0, (0.0, 1.0), true, "1 = mean of the ranks on 63, 126 and 252 sessions (lookback and skip unused). 0 = one lookback that skips the last skip sessions."),
+            param("lookback", "Lookback (sessions)", 252.0, (20.0, 504.0), true, "Only when blend = 0. 126 ≈ six months."),
             param("skip", "Skip most recent (sessions)", 21.0, (0.0, 63.0), true, "Only when blend = 0. Leave out the last month: short-term moves tend to reverse."),
-            param("top_n", "Hold at most N", 5.0, (1.0, 5.0), true, "New positions are 1/N of equity each."),
-            param("hold_rank", "Keep while rank ≤", 10.0, (1.0, 100.0), true, "The hold band: on a rebalance day a holding is sold when it falls below this rank. Must be ≥ top_n."),
-            param("rebalance_days", "Rebalance every (sessions)", 5.0, (1.0, 63.0), true, "5 ≈ weekly."),
+            param("top_n", "Hold at most N", 3.0, (1.0, 5.0), true, "New positions are 1/N of equity each."),
+            param("hold_rank", "Keep while rank ≤", 9.0, (1.0, 100.0), true, "The hold band: on a rebalance day a holding is sold when it falls below this rank. Must be ≥ top_n."),
+            param("rebalance_days", "Rebalance every (sessions)", 20.0, (1.0, 63.0), true, "5 ≈ weekly."),
             param("offset", "Offset (sessions)", 0.0, (0.0, 62.0), true, "Which session of each cycle rebalances; must be below rebalance_days."),
-            param("risk_days", "Check signals every (sessions)", 0.0, (0.0, 21.0), true, "Between rebalances, sell on the two signals and refill every N sessions. 0 = only on rebalance days. Must divide rebalance_days."),
-            param("trend_sma", "Stock trend average (sessions)", 50.0, (0.0, 250.0), true, "Sell a holding, and never buy a name, whose close is below its own N-day average. 0 = off."),
-            param("regime_sma", "SPY regime average (sessions)", 200.0, (0.0, 300.0), true, "Risk-off below SPY's N-day average: sell everything, buy nothing. 0 = off (and SPY is not required)."),
+            param("risk_days", "Check signals every (sessions)", 5.0, (0.0, 21.0), true, "Between rebalances, sell on the two signals and refill every N sessions. 0 = only on rebalance days. Must divide rebalance_days."),
+            param("trend_sma", "Stock trend average (sessions)", 0.0, (0.0, 250.0), true, "Sell a holding, and never buy a name, whose close is below its own N-day average. 0 = off."),
+            param("regime_sma", "SPY regime average (sessions)", 0.0, (0.0, 300.0), true, "Risk-off below SPY's N-day average: sell everything, buy nothing. 0 = off (and SPY is not required)."),
             param("min_dollar_volume_m", "Min daily dollar volume ($M)", 20.0, (0.0, 10_000.0), false, "Mean close × volume over the last 20 sessions. 0 = off."),
-            param("vol_target_pct", "Volatility target (% a year)", 0.0, (0.0, 200.0), false, "On a risk-on decision day, scale the planned book so its last-20-session volatility, annualised, is about this. 0 = off."),
-            param("sleeves", "Sleeves", 1.0, (1.0, 8.0), true, "Split the capital into N copies of these rules whose rebalance days are staggered by rebalance_days / N sessions. Must divide rebalance_days."),
+            param("vol_target_pct", "Volatility target (% a year)", 50.0, (0.0, 200.0), false, "On a risk-on decision day, scale the planned book so its last-20-session volatility, annualised, is about this. 0 = off."),
+            param("sleeves", "Sleeves", 4.0, (1.0, 8.0), true, "Split the capital into N copies of these rules whose rebalance days are staggered by rebalance_days / N sessions. Must divide rebalance_days."),
         ],
     }
 }
@@ -1217,8 +1219,16 @@ mod tests {
 
     #[test]
     fn lookback_covers_every_window_and_spy_is_required_only_with_the_filter() {
+        // The defaults are the chosen book: 12-1 momentum, no moving-average signals,
+        // a volatility target (which needs 21 closes).
         let (s, _) = build(ID, &HashMap::new()).unwrap();
-        assert_eq!(s.lookback(), 253, "max(253, 50, 200, 20)");
+        assert_eq!(s.lookback(), 274, "max(252 + 21 + 1, 0, 0, 20, 21)");
+        assert!(
+            s.required_symbols().is_empty(),
+            "no market filter by default"
+        );
+        let with_filter = HashMap::from([("regime_sma".to_string(), 200.0)]);
+        let (s, _) = build(ID, &with_filter).unwrap();
         assert_eq!(s.required_symbols(), [Symbol::from("SPY")]);
         let g = MomentumGuard {
             lookback: 126,
@@ -1254,17 +1264,20 @@ mod tests {
             kv.iter().map(|(k, v)| (k.to_string(), *v)).collect()
         };
         let err = |kv: &[(&str, f64)]| build(ID, &p(kv)).err().unwrap();
-        assert!(err(&[("hold_rank", 3.0)]).contains("hold_rank must be at least top_n"));
+        assert!(err(&[("hold_rank", 2.0)]).contains("hold_rank must be at least top_n"));
         assert!(
-            err(&[("offset", 5.0)]).contains("offset must be less than rebalance_days"),
-            "rebalance_days defaults to 5"
+            err(&[("offset", 20.0)]).contains("offset must be less than rebalance_days"),
+            "rebalance_days defaults to 20"
         );
         let e = err(&[("rebalance_days", 20.0), ("risk_days", 3.0)]);
         assert!(e.contains("risk_days must divide rebalance_days"), "{e}");
         assert!(build(ID, &p(&[("blend", 2.0)])).is_err());
         assert!(build(ID, &p(&[("top_n", 6.0)])).is_err());
         assert!(build(ID, &p(&[("rebalance_days", 20.0), ("risk_days", 5.0)])).is_ok());
-        assert!(build(ID, &p(&[("risk_days", 5.0)])).is_ok(), "5 divides 5");
+        assert!(
+            build(ID, &p(&[("risk_days", 10.0)])).is_ok(),
+            "10 divides 20"
+        );
         assert!(
             build(ID, &p(&[("top_n", 5.0), ("hold_rank", 5.0)])).is_ok(),
             "hold_rank may equal top_n"
@@ -1274,19 +1287,19 @@ mod tests {
         assert_eq!(s.id(), ID);
         // The spec's table: key, default, min, max, whole number.
         let want = [
-            ("blend", 1.0, 0.0, 1.0, true),
-            ("lookback", 126.0, 20.0, 504.0, true),
+            ("blend", 0.0, 0.0, 1.0, true),
+            ("lookback", 252.0, 20.0, 504.0, true),
             ("skip", 21.0, 0.0, 63.0, true),
-            ("top_n", 5.0, 1.0, 5.0, true),
-            ("hold_rank", 10.0, 1.0, 100.0, true),
-            ("rebalance_days", 5.0, 1.0, 63.0, true),
+            ("top_n", 3.0, 1.0, 5.0, true),
+            ("hold_rank", 9.0, 1.0, 100.0, true),
+            ("rebalance_days", 20.0, 1.0, 63.0, true),
             ("offset", 0.0, 0.0, 62.0, true),
-            ("risk_days", 0.0, 0.0, 21.0, true),
-            ("trend_sma", 50.0, 0.0, 250.0, true),
-            ("regime_sma", 200.0, 0.0, 300.0, true),
+            ("risk_days", 5.0, 0.0, 21.0, true),
+            ("trend_sma", 0.0, 0.0, 250.0, true),
+            ("regime_sma", 0.0, 0.0, 300.0, true),
             ("min_dollar_volume_m", 20.0, 0.0, 10_000.0, false),
-            ("vol_target_pct", 0.0, 0.0, 200.0, false),
-            ("sleeves", 1.0, 1.0, 8.0, true),
+            ("vol_target_pct", 50.0, 0.0, 200.0, false),
+            ("sleeves", 4.0, 1.0, 8.0, true),
         ];
         let params = spec().params;
         assert_eq!(params.len(), want.len());
