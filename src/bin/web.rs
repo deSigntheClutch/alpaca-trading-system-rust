@@ -26,7 +26,11 @@
 //! page builds its form from it), `GET /api/portfolio/universe` (every symbol with a
 //! daily bar file, joined with `config/universe.csv`), `POST /api/portfolio/run`
 //! (runs synchronously on a blocking thread, persists, returns the whole
-//! `PortfolioResult`), `GET /api/portfolio/runs` and `/api/portfolio/runs/{id}`. Pure
+//! `PortfolioResult`; a request with `persist: false` writes no file and one with
+//! `detail: false` gets empty `days`/`trades` but full metrics, for research sweeps;
+//! a strategy param `sleeves` > 1 runs that many staggered copies of the strategy
+//! as one merged account, see `sleeve_params`),
+//! `GET /api/portfolio/runs` and `/api/portfolio/runs/{id}`. Pure
 //! engine over bar files: no model, no broker, nothing that costs money.
 
 use std::collections::HashMap;
@@ -722,6 +726,31 @@ fn missing_required(strategy: &dyn PortfolioStrategy, symbols: &[String]) -> Opt
     ))
 }
 
+/// The params of each sleeve (#121), from the base strategy's filled params. `sleeves`
+/// absent or 1: the base params alone. K > 1: K copies whose `offset` is
+/// `(offset + i · rebalance_days / K) % rebalance_days` for i in 0..K, so the sleeves'
+/// rebalance days are spread evenly over the cycle. A strategy without `offset` and
+/// `rebalance_days` cannot be staggered: the error is the 400 message.
+fn sleeve_params(filled: &HashMap<String, f64>) -> Result<Vec<HashMap<String, f64>>, String> {
+    let k = filled.get("sleeves").map_or(1, |v| *v as usize);
+    if k <= 1 {
+        return Ok(vec![filled.clone()]);
+    }
+    let (Some(&offset), Some(&every)) = (filled.get("offset"), filled.get("rebalance_days")) else {
+        return Err(format!(
+            "sleeves {k} needs a strategy with offset and rebalance_days params, to stagger the sleeves"
+        ));
+    };
+    let (offset, every) = (offset as usize, every as usize);
+    Ok((0..k)
+        .map(|i| {
+            let mut p = filled.clone();
+            p.insert("offset".into(), ((offset + i * every / k) % every) as f64);
+            p
+        })
+        .collect())
+}
+
 /// Run a portfolio backtest to completion and return it. It is pure CPU over bar
 /// files (no model calls), a few hundred milliseconds for a large universe, so it
 /// runs on a blocking thread and the page simply awaits the response.
@@ -735,6 +764,18 @@ async fn post_portfolio_run(
     if let Some(msg) = missing_required(strategy.as_ref(), &symbols) {
         return Err(bad(StatusCode::BAD_REQUEST, msg));
     }
+    // One strategy per sleeve; a single sleeve is the base strategy itself. The echoed
+    // config keeps the base params (the base offset and the sleeve count).
+    let per_sleeve = sleeve_params(&params).map_err(|e| bad(StatusCode::BAD_REQUEST, e))?;
+    let sleeves: Vec<Box<dyn PortfolioStrategy>> = if per_sleeve.len() == 1 {
+        vec![strategy]
+    } else {
+        per_sleeve
+            .iter()
+            .map(|p| strategies::build(&req.strategy, p).map(|(s, _)| s))
+            .collect::<Result<_, _>>()
+            .map_err(|e| bad(StatusCode::BAD_REQUEST, e))?
+    };
     let window = parse_window(req.days, req.start.as_deref(), req.end.as_deref())?;
     let benchmark = req
         .benchmark
@@ -751,6 +792,9 @@ async fn post_portfolio_run(
         monthly_target: req.monthly_target,
         max_trades_per_week: req.max_trades_per_week,
     };
+    // Research flags (#121): absent means the behaviour every caller had before.
+    let persist = req.persist != Some(false);
+    let detail = req.detail != Some(false);
 
     let result = tokio::task::spawn_blocking(move || -> Result<PortfolioResult, ApiError> {
         let io =
@@ -772,18 +816,19 @@ async fn post_portfolio_run(
         };
         let bench = (!bench_bars.is_empty()).then_some(bench_bars.as_slice());
 
-        let run = portfolio::run_portfolio(&bars, strategy.as_ref(), &cfg, window, bench);
+        let refs: Vec<&dyn PortfolioStrategy> = sleeves.iter().map(|s| s.as_ref()).collect();
+        let run = portfolio::run_portfolio_sleeves(&bars, &refs, &cfg, window, bench);
         if run.days.is_empty() {
             return Err(bad(
                 StatusCode::BAD_REQUEST,
                 "none of the symbols has a daily bar in that window",
             ));
         }
-        let result = PortfolioResult {
+        let mut result = PortfolioResult {
             run_id: backtest::new_run_id(),
             created_at: chrono::Utc::now().timestamp_millis(),
             config: PortfolioRunConfig {
-                strategy: strategy.id().to_string(),
+                strategy: sleeves[0].id().to_string(),
                 params,
                 symbols,
                 skipped_symbols: run.skipped_symbols,
@@ -804,8 +849,15 @@ async fn post_portfolio_run(
             trades: run.trades,
             metrics: run.metrics,
         };
-        if let Err(e) = PortfolioStore::new(&p.portfolio).write(&result) {
-            tracing::warn!(error = %e, run = %result.run_id, "could not persist portfolio run");
+        if persist {
+            if let Err(e) = PortfolioStore::new(&p.portfolio).write(&result) {
+                tracing::warn!(error = %e, run = %result.run_id, "could not persist portfolio run");
+            }
+        }
+        if !detail {
+            // Metrics were computed from the full days above; only the payload shrinks.
+            result.days.clear();
+            result.trades.clear();
         }
         Ok(result)
     })
@@ -901,5 +953,277 @@ mod tests {
         // The normalised list from validate_portfolio is what gets checked.
         let symbols = validate_portfolio(&request(json!({}))).unwrap();
         assert_eq!(symbols, ["AAPL", "SPY"]);
+    }
+
+    /// Run files in `dir`, sorted (none when the directory does not exist).
+    fn run_files(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn persist_false_writes_no_file_and_detail_false_sends_metrics_only() {
+        let root = std::env::temp_dir().join(format!(
+            "web_portfolio_flags_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (bars_dir, runs_dir) = (root.join("bars"), root.join("runs"));
+        // Three trending names on 80 weekdays, written as the backfill would.
+        let store = BarFileStore::new(&bars_dir);
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let days: Vec<i64> = start
+            .iter_days()
+            .filter(|d| chrono::Datelike::weekday(d).num_days_from_monday() < 5)
+            .take(80)
+            .map(|d| d.and_hms_opt(5, 0, 0).unwrap().and_utc().timestamp_millis())
+            .collect();
+        for (sym, g) in [("AAA", 1.01), ("BBB", 1.004), ("CCC", 0.998)] {
+            let sym = Symbol::from(sym);
+            let series: Vec<Bar> = days
+                .iter()
+                .enumerate()
+                .map(|(i, &ts)| {
+                    let c = 100.0 * f64::powi(g, i as i32);
+                    Bar {
+                        symbol: sym.clone(),
+                        ts,
+                        open: c,
+                        high: c,
+                        low: c,
+                        close: c,
+                        volume: 1_000_000.0,
+                    }
+                })
+                .collect();
+            store.append(&sym, Timeframe::Day1, &series).unwrap();
+        }
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let paths = Paths {
+            backtest: s(&root.join("backtests")),
+            portfolio: s(&runs_dir),
+            events: s(&root.join("events.jsonl")),
+            bars: s(&bars_dir),
+            reports: s(&root.join("reports")),
+            universe: s(&root.join("universe.csv")),
+        };
+        let post = |flags: Value| {
+            let mut v = json!({
+                "symbols": ["AAA", "BBB", "CCC"],
+                "strategy": "momentum_rotation",
+                "params": { "lookback": 20, "skip": 0, "top_n": 2, "hold_rank": 2 },
+                "days": 40,
+                "benchmark": null,
+            });
+            for (k, x) in flags.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            post_portfolio_run(State(paths.clone()), Json(request(v)))
+        };
+
+        // Absent flags: written, full payload.
+        let Json(full) = post(json!({})).await.unwrap();
+        assert_eq!(full.days.len(), 40);
+        assert!(!full.trades.is_empty());
+        assert_eq!(run_files(&runs_dir), [format!("{}.json", full.run_id)]);
+
+        // persist false: same run, nothing new on disk.
+        let Json(quiet) = post(json!({ "persist": false })).await.unwrap();
+        assert_eq!(quiet.days, full.days);
+        assert_eq!(run_files(&runs_dir).len(), 1);
+
+        // detail false (and persist false): empty days and trades, complete metrics
+        // and config.
+        let Json(slim) = post(json!({ "persist": false, "detail": false }))
+            .await
+            .unwrap();
+        assert!(slim.days.is_empty() && slim.trades.is_empty());
+        assert_eq!(slim.metrics, full.metrics);
+        assert_eq!(slim.config.window_start, full.config.window_start);
+        assert_eq!(slim.config.params, full.config.params);
+        assert_eq!(run_files(&runs_dir).len(), 1);
+
+        // detail false alone: the response is slim, the stored file is the full run.
+        let Json(slim) = post(json!({ "detail": false })).await.unwrap();
+        assert!(slim.days.is_empty());
+        let stored = PortfolioStore::new(&runs_dir)
+            .read(&slim.run_id)
+            .unwrap()
+            .unwrap();
+        // Compared by shape: a JSON round trip may move an f64 by one ulp.
+        assert_eq!(stored.days.len(), full.days.len());
+        assert_eq!(stored.trades.len(), full.trades.len());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sleeve_offsets_are_spread_over_the_cycle() {
+        let p = |kv: &[(&str, f64)]| -> HashMap<String, f64> {
+            kv.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        let offsets = |kv: &[(&str, f64)]| -> Vec<f64> {
+            sleeve_params(&p(kv))
+                .unwrap()
+                .iter()
+                .map(|q| q["offset"])
+                .collect()
+        };
+        // (offset + i · rebalance_days / sleeves) % rebalance_days
+        let base = [("rebalance_days", 20.0), ("sleeves", 4.0)];
+        assert_eq!(
+            offsets(&[base[0], base[1], ("offset", 3.0)]),
+            [3.0, 8.0, 13.0, 18.0]
+        );
+        assert_eq!(
+            offsets(&[base[0], base[1], ("offset", 15.0)]),
+            [15.0, 0.0, 5.0, 10.0]
+        );
+        assert_eq!(
+            offsets(&[("rebalance_days", 10.0), ("sleeves", 2.0), ("offset", 7.0)]),
+            [7.0, 2.0]
+        );
+        // Everything else is the base params, sleeves included.
+        let all = sleeve_params(&p(&[base[0], base[1], ("offset", 3.0), ("top_n", 3.0)])).unwrap();
+        assert!(all
+            .iter()
+            .all(|q| q["top_n"] == 3.0 && q["sleeves"] == 4.0 && q.len() == 4));
+        // One sleeve, or no sleeves param: the base params alone.
+        let one = p(&[("offset", 3.0), ("sleeves", 1.0)]);
+        assert_eq!(sleeve_params(&one).unwrap(), std::slice::from_ref(&one));
+        assert_eq!(sleeve_params(&p(&[("top_n", 3.0)])).unwrap().len(), 1);
+        // A strategy that cannot be staggered.
+        let e = sleeve_params(&p(&[("sleeves", 2.0), ("rebalance_days", 20.0)])).unwrap_err();
+        assert!(
+            e.contains("needs a strategy with offset and rebalance_days"),
+            "{e}"
+        );
+        assert!(sleeve_params(&p(&[("sleeves", 2.0), ("offset", 0.0)])).is_err());
+    }
+
+    /// Three trending names on 80 weekdays in a fresh bar store under the temp dir.
+    fn trending_store(tag: &str) -> (std::path::PathBuf, Paths) {
+        let root = std::env::temp_dir().join(format!(
+            "web_portfolio_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bars_dir = root.join("bars");
+        let store = BarFileStore::new(&bars_dir);
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let days: Vec<i64> = start
+            .iter_days()
+            .filter(|d| chrono::Datelike::weekday(d).num_days_from_monday() < 5)
+            .take(80)
+            .map(|d| d.and_hms_opt(5, 0, 0).unwrap().and_utc().timestamp_millis())
+            .collect();
+        for (sym, g) in [("AAA", 1.01), ("BBB", 1.004), ("CCC", 0.998)] {
+            let sym = Symbol::from(sym);
+            let series: Vec<Bar> = days
+                .iter()
+                .enumerate()
+                .map(|(i, &ts)| {
+                    let c = 100.0 * f64::powi(g, i as i32);
+                    Bar {
+                        symbol: sym.clone(),
+                        ts,
+                        open: c,
+                        high: c,
+                        low: c,
+                        close: c,
+                        volume: 1_000_000.0,
+                    }
+                })
+                .collect();
+            store.append(&sym, Timeframe::Day1, &series).unwrap();
+        }
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let paths = Paths {
+            backtest: s(&root.join("backtests")),
+            portfolio: s(&root.join("runs")),
+            events: s(&root.join("events.jsonl")),
+            bars: s(&bars_dir),
+            reports: s(&root.join("reports")),
+            universe: s(&root.join("universe.csv")),
+        };
+        (root, paths)
+    }
+
+    #[tokio::test]
+    async fn sleeves_run_staggered_copies_and_echo_the_base_params() {
+        let (root, paths) = trending_store("sleeves");
+        let post = |strategy: &str, params: Value| {
+            post_portfolio_run(
+                State(paths.clone()),
+                Json(request(json!({
+                    "symbols": ["AAA", "BBB", "CCC"],
+                    "strategy": strategy,
+                    "params": params,
+                    "days": 40,
+                    "benchmark": null,
+                    "persist": false,
+                }))),
+            )
+        };
+        let params = json!({
+            "blend": 0, "lookback": 20, "skip": 0, "top_n": 2, "hold_rank": 2,
+            "rebalance_days": 10, "offset": 3, "trend_sma": 0, "regime_sma": 0,
+            "min_dollar_volume_m": 0, "sleeves": 2,
+        });
+        let Json(run) = post("momentum_guard", params).await.unwrap();
+        assert_eq!(run.config.params["offset"], 3.0, "the base offset");
+        assert_eq!(run.config.params["sleeves"], 2.0);
+        let index: HashMap<i64, usize> = run
+            .days
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.ts, i))
+            .collect();
+        // Sleeve 1 decides on days 3, 13, ...; sleeve 2 on days 8, 18, ...
+        let mut seen = [false; 2];
+        for f in run.days.iter().flat_map(|d| &d.fills) {
+            let day = index[&f.decided_ts];
+            let (sleeve, want) = if f.reason.starts_with("S1: ") {
+                (0, 3)
+            } else if f.reason.starts_with("S2: ") {
+                (1, 8)
+            } else {
+                panic!("untagged fill {f:?}");
+            };
+            assert_eq!(day % 10, want, "{f:?}");
+            seen[sleeve] = true;
+        }
+        assert_eq!(seen, [true, true]);
+        assert_eq!(
+            run.metrics.fills as usize,
+            run.days.iter().map(|d| d.fills.len()).sum::<usize>()
+        );
+
+        // A strategy without a sleeves param refuses it as an unknown param.
+        let (status, body) = post("momentum_rotation", json!({ "sleeves": 2 }))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body.0["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown param sleeves"),
+            "{body:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

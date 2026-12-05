@@ -154,6 +154,7 @@ mod tests {
                 worst_month: 0.0,
                 months_hitting_target: 0,
                 max_trades_in_week: 0,
+                fills: 0,
             },
         }
     }

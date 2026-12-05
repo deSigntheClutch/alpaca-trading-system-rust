@@ -222,7 +222,8 @@ export function PortfolioApp() {
             metrics={result.metrics}
             target={cfg.monthly_target}
             benchmark={cfg.benchmark}
-            maxTradesPerWeek={cfg.max_trades_per_week}
+            maxTradesPerWeek={cfg.max_trades_per_week ?? null}
+            sleeves={cfg.params.sleeves ?? 1}
           />
           <p className="hint pf-caveats">
             Caveats: fills at the next open ± slippage · universe = names listed today (survivorship

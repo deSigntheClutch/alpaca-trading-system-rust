@@ -10,14 +10,16 @@ use std::collections::HashMap;
 
 use crate::domain::portfolio::{ParamSpec, StrategySpec};
 use crate::domain::types::{Bar, Symbol};
-use crate::traits::PortfolioStrategy;
+use crate::traits::{PortfolioStrategy, StrategyContext, Target};
 
 pub mod equal_weight;
+pub mod momentum_guard;
 pub mod momentum_rotation;
 pub mod sma_rsi_book;
 pub mod xs_momentum;
 
 pub use equal_weight::EqualWeight;
+pub use momentum_guard::MomentumGuard;
 pub use momentum_rotation::MomentumRotation;
 pub use sma_rsi_book::SmaRsiBook;
 pub use xs_momentum::XsMomentum;
@@ -28,6 +30,7 @@ pub use xs_momentum::XsMomentum;
 /// in it comes last.
 pub fn registry() -> Vec<StrategySpec> {
     vec![
+        momentum_guard::spec(),
         momentum_rotation::spec(),
         xs_momentum::spec(),
         sma_rsi_book::spec(),
@@ -57,6 +60,7 @@ pub fn build(id: &str, params: &HashMap<String, f64>) -> Result<Built, String> {
         xs_momentum::ID => Box::new(XsMomentum::from_params(&filled)),
         sma_rsi_book::ID => Box::new(SmaRsiBook::from_params(&filled)),
         momentum_rotation::ID => Box::new(MomentumRotation::from_params(&filled)?),
+        momentum_guard::ID => Box::new(MomentumGuard::from_params(&filled)?),
         _ => unreachable!("every registry id has a build arm"),
     };
     Ok((strategy, filled))
@@ -133,6 +137,148 @@ fn sorted<'a>(bars: &'a HashMap<Symbol, &'a [Bar]>) -> Vec<(&'a Symbol, &'a [Bar
     let mut v: Vec<(&Symbol, &[Bar])> = bars.iter().map(|(s, b)| (s, *b)).collect();
     v.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
     v
+}
+
+// ---- shared by the hold-band momentum books (momentum_rotation, momentum_guard) ----
+//
+// Pure functions moved out of `momentum_rotation` so `momentum_guard` decides with
+// the very same code: same eligibility, same regime read, same sizing. The
+// differential test in `momentum_guard` pins that the two agree when the guard's
+// extra signals are off.
+
+/// The regime filter's index.
+pub const REGIME_SYMBOL: &str = "SPY";
+/// Sessions in the mean daily dollar volume.
+pub const ADV_DAYS: usize = 20;
+/// Largest believable close-to-close move inside the momentum window, as a ratio.
+pub const MAX_DAILY_RATIO: f64 = 2.0;
+
+const DAY_MS: f64 = 86_400_000.0;
+
+/// The symbol's last `need` bars if it is eligible to be ranked today, else `None`:
+/// (a) its last bar is today, (b) it has `need` bars, (c) they span no more than
+/// `(need − 1) · 1.6 + 10` calendar days (a longer span is a long halt or a reused
+/// ticker), (d) no close-to-close ratio inside them is outside
+/// `[1 / MAX_DAILY_RATIO, MAX_DAILY_RATIO]`, (e) the mean `close · volume` of its last
+/// `ADV_DAYS` bars is at least `min_dollar_volume_m` million (0 = off). `bars` is the
+/// context slice, oldest first, all `ts <= today`.
+fn eligible_window(
+    bars: &[Bar],
+    today: i64,
+    need: usize,
+    min_dollar_volume_m: f64,
+) -> Option<&[Bar]> {
+    // (a) fresh
+    if bars.last()?.ts != today {
+        return None;
+    }
+    // (b) enough history
+    if bars.len() < need {
+        return None;
+    }
+    let window = &bars[bars.len() - need..];
+    // (c) contiguous
+    let span_days = (today - window[0].ts) as f64 / DAY_MS;
+    if span_days > (need - 1) as f64 * 1.6 + 10.0 {
+        return None;
+    }
+    // (d) no implausible one-day move
+    let plausible = window.windows(2).all(|w| {
+        w[0].close > 0.0 && {
+            let r = w[1].close / w[0].close;
+            (1.0 / MAX_DAILY_RATIO..=MAX_DAILY_RATIO).contains(&r)
+        }
+    });
+    if !plausible {
+        return None;
+    }
+    // (e) liquid enough
+    if min_dollar_volume_m > 0.0 {
+        let recent = &bars[bars.len().saturating_sub(ADV_DAYS)..];
+        let adv = recent.iter().map(|b| b.close * b.volume).sum::<f64>() / recent.len() as f64;
+        if adv < min_dollar_volume_m * 1e6 {
+            return None;
+        }
+    }
+    Some(window)
+}
+
+/// Risk-on unless the filter is on (`regime_sma > 0`) and `REGIME_SYMBOL` is missing,
+/// stale, short of history or not above its own `regime_sma`-day average. Missing
+/// data counts as risk-off.
+fn regime_risk_on(ctx: &StrategyContext, regime_sma: usize) -> bool {
+    let n = regime_sma;
+    if n == 0 {
+        return true;
+    }
+    let Some(spy) = ctx.bars.get(&Symbol::from(REGIME_SYMBOL)) else {
+        return false;
+    };
+    match spy.last() {
+        Some(last) if last.ts == ctx.ts && spy.len() >= n => {
+            let avg = spy[spy.len() - n..].iter().map(|b| b.close).sum::<f64>() / n as f64;
+            last.close > avg
+        }
+        _ => false,
+    }
+}
+
+/// Held longs the context can see, by name, with their bars and current weight
+/// (`qty · last close / equity`).
+fn held_longs<'a>(ctx: &'a StrategyContext) -> Vec<(&'a Symbol, &'a [Bar], f64)> {
+    let mut held: Vec<(&Symbol, &[Bar], f64)> = ctx
+        .positions
+        .iter()
+        .filter(|(_, q)| **q > 0.0)
+        .filter_map(|(sym, q)| {
+            let bars = *ctx.bars.get(sym)?;
+            let close = bars.last()?.close;
+            Some((sym, bars, q * close / ctx.equity))
+        })
+        .collect();
+    held.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+    held
+}
+
+fn target(symbol: &Symbol, weight: f64, reason: String) -> Target {
+    Target {
+        symbol: symbol.clone(),
+        weight,
+        reason,
+    }
+}
+
+/// The hold-band book: exits at 0, entries in the order given, kept names last.
+/// The budget is `min(1, max_gross)`. Kept names keep their weight (no
+/// re-equalising); only kept names that drifted over the budget together are scaled
+/// back to it. Each entry gets `min(budget / top_n, free / entries)`, so a new name is
+/// 1/top_n of equity, or an equal share of what is free when that is less. Sizing
+/// inside the budget keeps the engine from scaling the whole book (kept names
+/// included) down to the cap.
+fn hold_band_book(
+    exits: Vec<Target>,
+    mut kept: Vec<Target>,
+    entries: Vec<(&Symbol, String)>,
+    top_n: usize,
+    max_gross: f64,
+) -> Vec<Target> {
+    let budget = max_gross.clamp(0.0, 1.0);
+    let kept_sum: f64 = kept.iter().map(|t| t.weight).sum();
+    if kept_sum > budget {
+        for t in kept.iter_mut() {
+            t.weight *= budget / kept_sum;
+        }
+    }
+    let free = (budget - kept_sum.min(budget)).max(0.0);
+    let entry_w = if entries.is_empty() {
+        0.0
+    } else {
+        (budget / top_n as f64).min(free / entries.len() as f64)
+    };
+    let entries = entries
+        .into_iter()
+        .map(|(sym, reason)| target(sym, entry_w, reason));
+    exits.into_iter().chain(entries).chain(kept).collect()
 }
 
 #[cfg(test)]

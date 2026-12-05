@@ -34,17 +34,12 @@ use crate::domain::portfolio::StrategySpec;
 use crate::domain::types::{Bar, Symbol};
 use crate::traits::{PortfolioStrategy, StrategyContext, Target};
 
-use super::{count, param, sorted};
+use super::{
+    count, eligible_window, held_longs, hold_band_book, param, regime_risk_on, sorted, target,
+};
+pub use super::{ADV_DAYS, MAX_DAILY_RATIO, REGIME_SYMBOL};
 
 pub const ID: &str = "momentum_rotation";
-/// The regime filter's index.
-pub const REGIME_SYMBOL: &str = "SPY";
-/// Sessions in the mean daily dollar volume.
-pub const ADV_DAYS: usize = 20;
-/// Largest believable close-to-close move inside the momentum window, as a ratio.
-pub const MAX_DAILY_RATIO: f64 = 2.0;
-
-const DAY_MS: f64 = 86_400_000.0;
 
 pub fn spec() -> StrategySpec {
     StrategySpec {
@@ -126,40 +121,9 @@ impl MomentumRotation {
     /// The symbol's momentum if it is eligible today, else `None`. `bars` is the
     /// context slice, oldest first, all `ts <= today`.
     fn score(&self, bars: &[Bar], today: i64) -> Option<f64> {
-        // (a) fresh
-        if bars.last()?.ts != today {
-            return None;
-        }
-        // (b) enough history
-        let need = self.need();
-        if bars.len() < need {
-            return None;
-        }
-        let window = &bars[bars.len() - need..];
-        // (c) contiguous: the window spans about as many calendar days as sessions
-        //     should; a longer span is a long halt or a reused ticker.
-        let span_days = (today - window[0].ts) as f64 / DAY_MS;
-        if span_days > (self.lookback + self.skip) as f64 * 1.6 + 10.0 {
-            return None;
-        }
-        // (d) no implausible one-day move
-        let plausible = window.windows(2).all(|w| {
-            w[0].close > 0.0 && {
-                let r = w[1].close / w[0].close;
-                (1.0 / MAX_DAILY_RATIO..=MAX_DAILY_RATIO).contains(&r)
-            }
-        });
-        if !plausible {
-            return None;
-        }
-        // (e) liquid enough
-        if self.min_dollar_volume_m > 0.0 {
-            let recent = &bars[bars.len().saturating_sub(ADV_DAYS)..];
-            let adv = recent.iter().map(|b| b.close * b.volume).sum::<f64>() / recent.len() as f64;
-            if adv < self.min_dollar_volume_m * 1e6 {
-                return None;
-            }
-        }
+        // (a)–(e): fresh, enough history, contiguous, no implausible one-day move,
+        // liquid enough (`super::eligible_window`).
+        let window = eligible_window(bars, today, self.need(), self.min_dollar_volume_m)?;
         // (f) a usable number
         let then = window[0].close;
         let momentum = window[self.lookback].close / then - 1.0;
@@ -169,32 +133,11 @@ impl MomentumRotation {
     /// Risk-on unless the filter is on and SPY is missing, stale, short of history or
     /// not above its own `regime_sma`-day average. Missing data counts as risk-off.
     fn risk_on(&self, ctx: &StrategyContext) -> bool {
-        let n = self.regime_sma;
-        if n == 0 {
-            return true;
-        }
-        let Some(spy) = ctx.bars.get(&Symbol::from(REGIME_SYMBOL)) else {
-            return false;
-        };
-        match spy.last() {
-            Some(last) if last.ts == ctx.ts && spy.len() >= n => {
-                let avg = spy[spy.len() - n..].iter().map(|b| b.close).sum::<f64>() / n as f64;
-                last.close > avg
-            }
-            _ => false,
-        }
+        regime_risk_on(ctx, self.regime_sma)
     }
 
     fn mom(&self, m: f64) -> String {
         format!("mom({},{}) {:+.1}%", self.lookback, self.skip, m * 100.0)
-    }
-}
-
-fn target(symbol: &Symbol, weight: f64, reason: String) -> Target {
-    Target {
-        symbol: symbol.clone(),
-        weight,
-        reason,
     }
 }
 
@@ -237,17 +180,7 @@ impl PortfolioStrategy for MomentumRotation {
             .collect();
 
         // Held longs we can see, by name, with their current weight.
-        let mut held: Vec<(&Symbol, &[Bar], f64)> = ctx
-            .positions
-            .iter()
-            .filter(|(_, q)| **q > 0.0)
-            .filter_map(|(sym, q)| {
-                let bars = *ctx.bars.get(sym)?;
-                let close = bars.last()?.close;
-                Some((sym, bars, q * close / ctx.equity))
-            })
-            .collect();
-        held.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+        let held = held_longs(ctx);
 
         if !self.risk_on(ctx) {
             let reason = format!(
@@ -299,43 +232,25 @@ impl PortfolioStrategy for MomentumRotation {
             }
         }
 
-        // The book's budget: 100% of equity, or less when the run caps gross below
-        // that. Sizing inside it keeps the engine from scaling the whole book (kept
-        // names included) down to the cap.
-        let budget = ctx.max_gross.clamp(0.0, 1.0);
-        // Kept names keep their weight (no re-equalising); only kept names that
-        // drifted over the budget are scaled back to it.
-        let kept_sum: f64 = kept.iter().map(|t| t.weight).sum();
-        if kept_sum > budget {
-            for t in kept.iter_mut() {
-                t.weight *= budget / kept_sum;
-            }
-        }
-        let free = (budget - kept_sum.min(budget)).max(0.0);
-
         let held_names: HashSet<&Symbol> = held.iter().map(|(s, _, _)| *s).collect();
         let slots = self.top_n.saturating_sub(kept.len());
-        let picks: Vec<(usize, &Symbol, f64)> = ranked
+        let entries: Vec<(&Symbol, String)> = ranked
             .iter()
             .enumerate()
             .filter(|(_, (s, m))| *m > 0.0 && !held_names.contains(s))
             .take(slots)
-            .map(|(i, (s, m))| (i + 1, *s, *m))
+            .map(|(i, (s, m))| (*s, format!("buy: {}, rank {}/{total}", self.mom(*m), i + 1)))
             .collect();
-        let entry_w = if picks.is_empty() {
-            0.0
-        } else {
-            (budget / self.top_n as f64).min(free / picks.len() as f64)
-        };
-        let entries = picks.into_iter().map(|(r, sym, m)| {
-            target(
-                sym,
-                entry_w,
-                format!("buy: {}, rank {r}/{total}", self.mom(m)),
-            )
-        });
 
-        Some(exits.into_iter().chain(entries).chain(kept).collect())
+        // Sized inside min(1, max_gross); kept names keep their weight
+        // (`super::hold_band_book`).
+        Some(hold_band_book(
+            exits,
+            kept,
+            entries,
+            self.top_n,
+            ctx.max_gross,
+        ))
     }
 }
 
